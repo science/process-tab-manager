@@ -1337,6 +1337,7 @@ const NOTIFY_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(60);
 /// One-shot flag for "notify-send is missing" stderr noise: we log
 /// the absence once per process and never again, so a libnotify-less
 /// system doesn't print a warning every transition.
+#[cfg(not(test))]
 static NOTIFY_SEND_MISSING_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -1381,15 +1382,51 @@ fn decide_notify(
     }
 }
 
+/// Notification title + urgency for a health state; None for Healthy
+/// (recovery doesn't earn a toast).
+fn notify_title_and_urgency(state: HealthState) -> Option<(&'static str, &'static str)> {
+    match state {
+        HealthState::Broken => Some(("PTM: terminals not opening", "critical")),
+        HealthState::Degraded => Some(("PTM: terminal spawn slow", "normal")),
+        HealthState::Healthy => None,
+    }
+}
+
+// Test double for `fire_notify_send`. Unit tests drive the health board
+// through real Broken/Degraded transitions; with the real implementation
+// every `cargo test` popped a critical "PTM: terminals not opening" toast
+// on the developer's desktop. In test builds the would-be notification is
+// recorded per test thread instead, so tests can still assert on it.
+#[cfg(test)]
+thread_local! {
+    static TEST_NOTIFICATIONS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drain the (title, summary) pairs `fire_notify_send` recorded on this
+/// test thread.
+#[cfg(test)]
+fn take_test_notifications() -> Vec<(String, String)> {
+    TEST_NOTIFICATIONS.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}
+
+#[cfg(test)]
+fn fire_notify_send(new_state: HealthState, summary: &str) -> bool {
+    let Some((title, _urgency)) = notify_title_and_urgency(new_state) else {
+        return false;
+    };
+    TEST_NOTIFICATIONS.with(|n| n.borrow_mut().push((title.to_string(), summary.to_string())));
+    true
+}
+
 /// Shell out to `notify-send` for a Degraded/Broken transition.
 /// Returns `true` if the spawn succeeded (the notification daemon
 /// may still reject it — we don't wait). Missing `notify-send` logs
 /// once and is otherwise silent.
+#[cfg(not(test))]
 fn fire_notify_send(new_state: HealthState, summary: &str) -> bool {
-    let (title, urgency) = match new_state {
-        HealthState::Broken => ("PTM: terminals not opening", "critical"),
-        HealthState::Degraded => ("PTM: terminal spawn slow", "normal"),
-        HealthState::Healthy => return false,
+    let Some((title, urgency)) = notify_title_and_urgency(new_state) else {
+        return false;
     };
     let result = std::process::Command::new("notify-send")
         .args([
@@ -18736,5 +18773,31 @@ mod tests {
             c.last().unwrap(),
             "-misc-fixed-medium-r-normal--13-120-75-75-c-70-iso8859-1"
         );
+    }
+
+    // ── Desktop notifications must never fire from unit tests ──
+
+    #[test]
+    fn wedge_transition_records_notification_instead_of_running_notify_send() {
+        // Regression: tests that drive the health board to Broken used to
+        // spawn the real `notify-send`, popping a critical "PTM: terminals
+        // not opening / gnome-terminal-server spawn wedged" alert on the
+        // developer's desktop on every `cargo test`.
+        with_isolated_cache_home(|_cache| {
+            super::take_test_notifications();
+            let mut app = fresh_app();
+            app.record_health_failure(super::HealthEvent {
+                at: 1000,
+                kind: super::HealthEventKind::SpawnWedged,
+                terminal: Some("gnome-terminal-server".to_string()),
+            });
+            assert_eq!(
+                super::take_test_notifications(),
+                vec![(
+                    "PTM: terminals not opening".to_string(),
+                    "gnome-terminal-server spawn wedged".to_string()
+                )]
+            );
+        });
     }
 }

@@ -74,6 +74,8 @@ Single-file binary (~12000 LOC) with clean separation of concerns within `main.r
 
 All `App` methods: `build_display_rows`, `hit_test_row`, `drop_index_from_y`, group operations (`create_group`, `add_to_group`, `remove_from_group`, `delete_group`, `rename_group`, `toggle_collapse`), drag resolution (`handle_drop`, `is_gap_in_group`, `reorder_within_group`), and `build_menu_entries`.
 
+Side effects that would leak out of a unit test are swapped for test doubles under `#[cfg(test)]`. Example: `fire_notify_send` records `(title, summary)` pairs (read them with `take_test_notifications()`) instead of running `notify-send`. Before that existed, health-board tests popped real "PTM: terminals not opening" alerts on the desktop during `cargo test`.
+
 ### What requires X11
 
 Rendering, EWMH property queries, window activation/snapping, context menu popup, color allocation.

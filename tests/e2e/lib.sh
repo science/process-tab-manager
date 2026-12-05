@@ -28,6 +28,10 @@ export TMUX_TMPDIR=$(mktemp -d -t ptm-e2e-tmux.XXXXXX)
 # of the user's sessions. Sever the link before the first tmux command.
 # This fired for real once (2026-07-09); do not remove.
 unset TMUX
+# Scripts click at hard-coded 96-DPI coordinates. Xvfb has no Xft.dpi so
+# PTM picks scale 1.0 on its own, but an exported PTM_SCALE would override
+# that and move every row out from under the clicks.
+unset PTM_SCALE
 
 # Temp dirs removed by the EXIT trap. Register more via e2e_mktemp_dir.
 # (Screenshot dirs are typically created with plain mktemp instead, so

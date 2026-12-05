@@ -9,7 +9,7 @@ source "$HOME/.cargo/env"
 ./build.sh dev                                                    # Build dev binary into /tmp/ptm-dev (run in place)
 ./build.sh release                                                # Build + copy binary to ~/.local/bin/ptm (persistent)
 ./install.sh                                                      # build.sh release + desktop entry/icon/tmux dep
-CARGO_TARGET_DIR=/tmp/ptm-dev cargo test                          # 506 unit + 10 e2e (Xvfb, ~30s)
+CARGO_TARGET_DIR=/tmp/ptm-dev cargo test                          # 524 unit + 10 e2e (Xvfb, ~30s)
 CARGO_TARGET_DIR=/tmp/ptm-dev cargo test --bin ptm                # unit tests only (~50ms)
 CARGO_TARGET_DIR=/tmp/ptm-dev cargo test --test e2e_kill_session  # only the e2e suite (~25s)
 DISPLAY=:0 /tmp/ptm-dev/release/ptm                               # Run dev build (needs X11 desktop)
@@ -68,7 +68,7 @@ Single-file binary (~12000 LOC) with clean separation of concerns within `main.r
 - **Renderer**: double-buffered drawing to pixmap, copies to window. Items, group headers, ghost drag, drop indicators, hover, active highlight
 - **Context menu**: override-redirect popup with pointer grab. `build_menu_entries` / `open_context_menu` / `draw_context_menu`
 - **Event loop**: single `wait_for_event` loop with two modes: context menu (grab active) and normal
-- **Tests**: `#[cfg(test)] mod tests` at bottom of `src/main.rs` — 496 unit tests covering pure state logic. The Xvfb-driven e2e harness lives separately under `tests/`.
+- **Tests**: `#[cfg(test)] mod tests` at bottom of `src/main.rs` — 524 unit tests covering pure state logic. The Xvfb-driven e2e harness lives separately under `tests/`.
 
 ### What's testable without X11
 
@@ -78,10 +78,14 @@ All `App` methods: `build_display_rows`, `hit_test_row`, `drop_index_from_y`, gr
 
 Rendering, EWMH property queries, window activation/snapping, context menu popup, color allocation.
 
+## HiDPI scaling
+
+All layout sizes are BASE_* constants at 96 DPI, but production code never reads them directly: it reads a `Metrics` value (`app.metrics`, a local `m` in draw/layout functions). `Metrics::for_scale(scale)` multiplies every base size; `Metrics::default()` is scale 1.0 and reproduces the legacy layout pixel-for-pixel. At startup `main` resolves the scale (`PTM_SCALE` env, else `Xft.dpi / 96` from the root window's `RESOURCE_MANAGER` property, else 1.0), opens the font at the scaled pixel size via `open_ui_font`, and folds the font's real glyph width/ascent/descent in with `Metrics::with_font`. New layout code must take sizes from `Metrics` (use `m.px(n)` for an ad-hoc offset) so hit-testing and drawing stay in sync at every scale. Unit tests build `App::new`, which uses `Metrics::default()`, so 96-DPI expectations hold; set `app.metrics = Metrics::for_scale(1.5)` to test scaled geometry. The e2e harness (`tests/e2e_kill_session.rs` and `tests/e2e/lib.sh`) strips `PTM_SCALE` because its scripts click at 96-DPI coordinates.
+
 ## x11rb API Notes
 
 - `AtomEnum` variants (e.g. `AtomEnum::WM_CLASS`) can be passed directly to `get_property` — do NOT call `.into()` on them (causes ambiguous type inference)
-- Font: Nimbus Mono L 13px with fallback to fixed 13px
+- Font: Nimbus Mono L at `13 × scale` px, falling back to misc-fixed at that size, then misc-fixed 13px. `open_font` errors arrive asynchronously, so each candidate is checked with `.check()` before trying the next
 - `image_text8` is Latin-1 only — no Unicode, use ASCII (`+`/`-` for collapse)
 - Override-redirect windows need explicit event masks + pointer grab for menus
 - `grab_pointer(owner_events: false)` routes all pointer events to grab window with relative coords

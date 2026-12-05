@@ -31,6 +31,10 @@ fn run_e2e_script(script_name: &str) -> (bool, String) {
     let output = Command::new("bash")
         .arg(&script)
         .env("PTM_BIN", PTM_BIN)
+        // The scripts click at hard-coded 96-DPI coordinates. Xvfb has no
+        // Xft.dpi, so PTM auto-detects scale 1.0 — but a PTM_SCALE exported
+        // in the developer's shell would override that and break every click.
+        .env_remove("PTM_SCALE")
         .output()
         .expect("failed to spawn bash");
 

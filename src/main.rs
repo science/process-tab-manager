@@ -46,7 +46,9 @@ const INDICATOR_COLOR: u32 = 0x61afef;
 const GHOST_COLOR: u32 = 0x3e4451;
 const ITEM_COLOR: u32 = 0x2c313a;
 const ITEM_HOVER_COLOR: u32 = 0x333842;
-const ITEM_ACTIVE_COLOR: u32 = 0x2d3340;
+// Must be clearly distinguishable from ITEM_COLOR / ITEM_HOVER_COLOR (guarded
+// by a unit test): the old 0x2d3340 was invisible against 0x2c313a.
+const ITEM_ACTIVE_COLOR: u32 = 0x2b4468;
 const ACTIVE_STRIPE_COLOR: u32 = 0x61afef;
 const MENU_BG_COLOR: u32 = 0x21252b;
 const MENU_BORDER_COLOR: u32 = 0x3e4451;
@@ -74,6 +76,10 @@ const HEALTH_RED_FG: u32 = 0xffffff;
 
 struct Atoms {
     net_client_list: Atom,
+    /// `_NET_CLIENT_LIST_STACKING` — managed windows in z-order, bottom to top.
+    net_client_list_stacking: Atom,
+    /// `_NET_WM_STATE_HIDDEN` — set on minimized windows.
+    net_wm_state_hidden: Atom,
     net_active_window: Atom,
     net_wm_name: Atom,
     net_wm_desktop: Atom,
@@ -134,8 +140,12 @@ impl Atoms {
         let c15 = conn.intern_atom(false, b"_PTM_DUMP_RECIPES")?;
         let c16 = conn.intern_atom(false, b"_PTM_ID")?;
         let c17 = conn.intern_atom(false, b"_PTM_SESSION")?;
+        let c20 = conn.intern_atom(false, b"_NET_CLIENT_LIST_STACKING")?;
+        let c21 = conn.intern_atom(false, b"_NET_WM_STATE_HIDDEN")?;
         Ok(Self {
             net_client_list: c0.reply()?.atom,
+            net_client_list_stacking: c20.reply()?.atom,
+            net_wm_state_hidden: c21.reply()?.atom,
             net_active_window: c1.reply()?.atom,
             net_wm_name: c2.reply()?.atom,
             net_wm_desktop: c3.reply()?.atom,
@@ -1848,6 +1858,9 @@ struct App {
     confirm: Option<ConfirmPopup>,
     rename: Option<RenameState>,
     active_wid: Option<u32>,
+    /// Topmost row-window in z-order (see `update_top_wid`). Drives the
+    /// sidebar highlight; `active_wid` (focus) is only a fallback.
+    top_wid: Option<u32>,
     hover_row: Option<usize>,
     top_button_hover: Option<TopButton>,
     /// Whether `tmux -V` succeeds. Probed once at startup; cached here so
@@ -1934,6 +1947,11 @@ struct App {
 const DROP_HIGHLIGHT_DURATION: std::time::Duration = std::time::Duration::from_millis(1500);
 
 impl App {
+    /// Which window's row to highlight: topmost in z-order, else focused.
+    fn highlight_wid(&self) -> Option<u32> {
+        self.top_wid.or(self.active_wid)
+    }
+
     fn new(our_wid: u32) -> Self {
         Self {
             items: Vec::new(),
@@ -1945,6 +1963,7 @@ impl App {
             confirm: None,
             rename: None,
             active_wid: None,
+            top_wid: None,
             hover_row: None,
             top_button_hover: None,
             tmux_available: false,
@@ -2991,6 +3010,61 @@ fn get_client_list(
         .collect())
 }
 
+fn get_client_list_stacking(
+    conn: &impl Connection,
+    root: Window,
+    atoms: &Atoms,
+) -> Result<Vec<u32>, Box<dyn std::error::Error>> {
+    let reply = conn
+        .get_property(
+            false,
+            root,
+            atoms.net_client_list_stacking,
+            AtomEnum::WINDOW,
+            0,
+            4096,
+        )?
+        .reply()?;
+    Ok(reply
+        .value
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
+}
+
+/// True if the window's `_NET_WM_STATE` contains `_NET_WM_STATE_HIDDEN`
+/// (i.e. it is minimized). Errors count as "not hidden".
+fn is_window_hidden(conn: &impl Connection, wid: Window, atoms: &Atoms) -> bool {
+    let Ok(cookie) = conn.get_property(false, wid, atoms.net_wm_state, AtomEnum::ATOM, 0, 32)
+    else {
+        return false;
+    };
+    let Ok(reply) = cookie.reply() else {
+        return false;
+    };
+    reply
+        .value
+        .chunks_exact(4)
+        .any(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) == atoms.net_wm_state_hidden)
+}
+
+/// The topmost window in z-order that `is_candidate` accepts.
+/// `stacking` is bottom-to-top, as `_NET_CLIENT_LIST_STACKING` reports it.
+fn topmost_wid(stacking: &[u32], is_candidate: impl Fn(u32) -> bool) -> Option<u32> {
+    stacking.iter().rev().copied().find(|&w| is_candidate(w))
+}
+
+/// Recompute `app.top_wid` from the WM's stacking order. Only windows that
+/// are rows in the sidebar (so never PTM itself) and not minimized count.
+fn update_top_wid(conn: &impl Connection, root: Window, atoms: &Atoms, app: &mut App) {
+    app.top_wid = match get_client_list_stacking(conn, root, atoms) {
+        Ok(stacking) => topmost_wid(&stacking, |w| {
+            app.find_item(w).is_some() && !is_window_hidden(conn, w, atoms)
+        }),
+        Err(_) => None,
+    };
+}
+
 fn get_active_window(
     conn: &impl Connection,
     root: Window,
@@ -3858,6 +3932,7 @@ fn refresh_items(
     app.active_wid = get_active_window(conn, root, atoms).unwrap_or(None);
 
     app.items = new_items;
+    update_top_wid(conn, root, atoms, app);
     // Apply any group-attach intents that rode on claim-tier attaches.
     // Must run after `app.items` is updated so `make_group_member_for_wid`
     // can read the new item's label/wm_class. `add_to_group` itself
@@ -5589,6 +5664,7 @@ fn ensure_session_ptm_id(session: &str) -> String {
 enum PropertyAction {
     RefreshClientList,
     UpdateActiveWindow,
+    UpdateStacking,
     UpdateWindowTitle,
     Ignore,
 }
@@ -5599,12 +5675,15 @@ fn classify_property_event(
     net_client_list: u32,
     net_active_window: u32,
     net_wm_name: u32,
+    net_client_list_stacking: u32,
 ) -> PropertyAction {
     if is_root {
         if atom == net_client_list {
             PropertyAction::RefreshClientList
         } else if atom == net_active_window {
             PropertyAction::UpdateActiveWindow
+        } else if atom == net_client_list_stacking {
+            PropertyAction::UpdateStacking
         } else {
             PropertyAction::Ignore
         }
@@ -5812,7 +5891,7 @@ impl Renderer {
                 }
                 DisplayRow::Window { wid, group_id } => {
                     if let Some(item) = app.find_item(*wid) {
-                        let is_active = app.active_wid == Some(*wid);
+                        let is_active = app.highlight_wid() == Some(*wid);
                         let drop_hi = app.drop_highlight_active_for(*wid);
                         let ix = app.item_x();
                         let iw = app.item_w();
@@ -6156,7 +6235,9 @@ impl Renderer {
             &[Rectangle {
                 x,
                 y,
-                width: 3,
+                // Wider stripe for the active row: the color alone can match
+                // the row's own accent (both can be 0x61afef).
+                width: if is_active { 6 } else { 3 },
                 height: h,
             }],
         )?;
@@ -9311,6 +9392,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 atoms.net_client_list,
                 atoms.net_active_window,
                 atoms.net_wm_name,
+                atoms.net_client_list_stacking,
             );
             match action {
                 PropertyAction::RefreshClientList => {
@@ -9326,9 +9408,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         renderer.redraw(&conn, &app)?;
                     }
                 }
-                PropertyAction::UpdateActiveWindow => {
+                PropertyAction::UpdateActiveWindow | PropertyAction::UpdateStacking => {
                     app.active_wid =
                         get_active_window(&conn, root, &atoms).unwrap_or(None);
+                    update_top_wid(&conn, root, &atoms, &mut app);
                     if app.context_menu.is_none()
                         && app.rename.is_none()
                         && app.confirm.is_none()
@@ -9993,6 +10076,7 @@ fn handle_release(
         DisplayRow::Window { wid, .. } => {
             let _ = activate_window(conn, root, wid, atoms);
             app.active_wid = Some(wid);
+            app.top_wid = Some(wid);
             std::thread::sleep(std::time::Duration::from_millis(50));
             let _ = snap_to_sidebar(conn, root, app.our_wid, wid, atoms);
             None
@@ -11959,7 +12043,7 @@ mod tests {
     #[test]
     fn classify_property_root_client_list() {
         assert_eq!(
-            classify_property_event(100, true, 100, 101, 102),
+            classify_property_event(100, true, 100, 101, 102, 103),
             PropertyAction::RefreshClientList
         );
     }
@@ -11967,15 +12051,78 @@ mod tests {
     #[test]
     fn classify_property_root_active_window() {
         assert_eq!(
-            classify_property_event(101, true, 100, 101, 102),
+            classify_property_event(101, true, 100, 101, 102, 103),
             PropertyAction::UpdateActiveWindow
         );
     }
 
     #[test]
+    fn classify_property_root_client_list_stacking() {
+        assert_eq!(
+            classify_property_event(103, true, 100, 101, 102, 103),
+            PropertyAction::UpdateStacking
+        );
+        // Only on the root window: a same-named atom on a client is noise.
+        assert_eq!(
+            classify_property_event(103, false, 100, 101, 102, 103),
+            PropertyAction::Ignore
+        );
+    }
+
+    #[test]
+    fn topmost_wid_picks_last_candidate_in_stacking_order() {
+        // Stacking is bottom -> top.
+        assert_eq!(topmost_wid(&[1, 2, 3], |_| true), Some(3));
+    }
+
+    #[test]
+    fn topmost_wid_skips_non_candidates() {
+        // 9 is e.g. PTM itself or a panel: on top, but not a row.
+        assert_eq!(topmost_wid(&[1, 2, 9], |w| w != 9), Some(2));
+    }
+
+    #[test]
+    fn topmost_wid_skips_hidden_windows() {
+        // A minimized window can linger at the top of the stacking list.
+        assert_eq!(topmost_wid(&[1, 2, 3], |w| w != 3), Some(2));
+    }
+
+    #[test]
+    fn topmost_wid_empty_or_no_candidates() {
+        assert_eq!(topmost_wid(&[], |_| true), None);
+        assert_eq!(topmost_wid(&[1, 2], |_| false), None);
+    }
+
+    #[test]
+    fn highlight_prefers_top_wid_falls_back_to_active() {
+        let mut app = App::new(1);
+        assert_eq!(app.highlight_wid(), None);
+        app.active_wid = Some(5);
+        assert_eq!(app.highlight_wid(), Some(5));
+        app.top_wid = Some(7);
+        assert_eq!(app.highlight_wid(), Some(7));
+    }
+
+    /// Regression: the active-row background was 0x2d3340 vs 0x2c313a for a
+    /// normal row (channel diff <= 7), i.e. invisible. Require a clearly
+    /// visible difference from both the idle and hover backgrounds.
+    #[test]
+    fn active_row_color_is_clearly_distinct() {
+        fn dist(a: u32, b: u32) -> u32 {
+            let ch = |c: u32, sh: u32| ((c >> sh) & 0xff) as i32;
+            [16, 8, 0]
+                .iter()
+                .map(|&sh| (ch(a, sh) - ch(b, sh)).unsigned_abs())
+                .sum()
+        }
+        assert!(dist(ITEM_ACTIVE_COLOR, ITEM_COLOR) >= 40);
+        assert!(dist(ITEM_ACTIVE_COLOR, ITEM_HOVER_COLOR) >= 40);
+    }
+
+    #[test]
     fn classify_property_window_net_wm_name() {
         assert_eq!(
-            classify_property_event(102, false, 100, 101, 102),
+            classify_property_event(102, false, 100, 101, 102, 103),
             PropertyAction::UpdateWindowTitle
         );
     }
@@ -11983,7 +12130,7 @@ mod tests {
     #[test]
     fn classify_property_window_legacy_wm_name() {
         assert_eq!(
-            classify_property_event(u32::from(AtomEnum::WM_NAME), false, 100, 101, 102),
+            classify_property_event(u32::from(AtomEnum::WM_NAME), false, 100, 101, 102, 103),
             PropertyAction::UpdateWindowTitle
         );
     }
@@ -11991,7 +12138,7 @@ mod tests {
     #[test]
     fn classify_property_ignores_unknown_root_atom() {
         assert_eq!(
-            classify_property_event(999, true, 100, 101, 102),
+            classify_property_event(999, true, 100, 101, 102, 103),
             PropertyAction::Ignore
         );
     }
@@ -11999,7 +12146,7 @@ mod tests {
     #[test]
     fn classify_property_ignores_unknown_window_atom() {
         assert_eq!(
-            classify_property_event(999, false, 100, 101, 102),
+            classify_property_event(999, false, 100, 101, 102, 103),
             PropertyAction::Ignore
         );
     }
@@ -12008,7 +12155,7 @@ mod tests {
     fn classify_property_wm_name_on_root_is_ignored() {
         // _NET_WM_NAME on the root window is not the taskbar signal we care about
         assert_eq!(
-            classify_property_event(102, true, 100, 101, 102),
+            classify_property_event(102, true, 100, 101, 102, 103),
             PropertyAction::Ignore
         );
     }

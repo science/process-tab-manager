@@ -1940,6 +1940,11 @@ struct App {
     /// Bounded so a WM that keeps mis-framing us can't trigger an endless
     /// toggle loop.
     frame_heal_attempts: u8,
+    /// Tracked windows that still exist but are not shown this refresh:
+    /// on another desktop, or briefly missing from `_NET_CLIENT_LIST`
+    /// while the window manager restarts. They keep their `display_order`
+    /// slot and group membership; `build_display_rows` just skips them.
+    hidden_wids: HashSet<u32>,
 }
 
 /// How long a successful-drop row highlight stays visible before fading out.
@@ -1987,6 +1992,7 @@ impl App {
             last_notify_marker: None,
             frame_check_at: None,
             frame_heal_attempts: 0,
+            hidden_wids: HashSet::new(),
         }
     }
 
@@ -2152,6 +2158,9 @@ impl App {
         for slot in &self.display_order {
             match slot {
                 DisplaySlot::Window(wid) => {
+                    if self.hidden_wids.contains(wid) {
+                        continue;
+                    }
                     self.display_rows.push(DisplayRow::Window {
                         wid: *wid,
                         group_id: None,
@@ -2164,6 +2173,9 @@ impl App {
                             match group.kind {
                                 GroupKind::Normal => {
                                     for member_wid in group.live_wids() {
+                                        if self.hidden_wids.contains(&member_wid) {
+                                            continue;
+                                        }
                                         self.display_rows.push(DisplayRow::Window {
                                             wid: member_wid,
                                             group_id: Some(*gid),
@@ -2189,6 +2201,69 @@ impl App {
                 }
             }
         }
+    }
+
+    /// FM-2 fix (Phase 2c): a group member whose window is gone becomes a
+    /// GHOST (`live_wid: None`) rather than being removed, so a group whose
+    /// windows briefly close does not collapse to zero members.
+    ///
+    /// "Gone" means neither `visible` nor `retained`. A window that is
+    /// merely on another desktop, or missing from `_NET_CLIENT_LIST` for a
+    /// moment during a WM restart, stays bound: re-matching it on return
+    /// would rely on fuzzy label matching, and terminal titles change.
+    fn ghost_departed_members(&mut self, visible: &[u32], retained: &HashSet<u32>) {
+        let present: HashSet<u32> = visible.iter().chain(retained.iter()).copied().collect();
+        for group in &mut self.groups {
+            for member in &mut group.members {
+                if let Some(wid) = member.live_wid {
+                    if !present.contains(&wid) {
+                        member.live_wid = None;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bring `display_order` in line with one refresh's view of the X
+    /// server.
+    ///
+    /// - `visible`: normal windows on the current desktop, in
+    ///   `_NET_CLIENT_LIST` order.
+    /// - `retained`: tracked windows that are not shown but still exist.
+    ///
+    /// Slots for retained windows stay where the user put them and are
+    /// recorded in `hidden_wids`, so `build_display_rows` skips them.
+    /// Slots for windows that are gone, and for deleted groups, are
+    /// dropped. Windows PTM has never placed are appended in client-list
+    /// order, which keeps first placement deterministic.
+    fn sync_display_order(&mut self, visible: &[u32], retained: &HashSet<u32>) {
+        let visible_set: HashSet<u32> = visible.iter().copied().collect();
+        let groups = &self.groups;
+        self.display_order.retain(|slot| match slot {
+            DisplaySlot::Window(wid) => visible_set.contains(wid) || retained.contains(wid),
+            DisplaySlot::Group(gid) => groups.iter().any(|g| g.id == *gid),
+        });
+        let mut known_wids = HashSet::new();
+        for slot in &self.display_order {
+            if let DisplaySlot::Window(wid) = slot {
+                known_wids.insert(*wid);
+            }
+        }
+        for group in &self.groups {
+            for wid in group.live_wids() {
+                known_wids.insert(wid);
+            }
+        }
+        for &wid in visible {
+            if known_wids.insert(wid) {
+                self.display_order.push(DisplaySlot::Window(wid));
+            }
+        }
+        self.hidden_wids = retained
+            .iter()
+            .filter(|w| !visible_set.contains(w))
+            .copied()
+            .collect();
     }
 
     fn item_x(&self) -> i16 {
@@ -2508,17 +2583,26 @@ impl App {
                 return slot_idx;
             }
             match slot {
-                DisplaySlot::Window(_) => {
-                    row_count += 1;
+                // Must count exactly the rows build_display_rows emits:
+                // hidden windows (other desktop) have a slot but no row.
+                DisplaySlot::Window(wid) => {
+                    if !self.hidden_wids.contains(wid) {
+                        row_count += 1;
+                    }
                 }
                 DisplaySlot::Group(gid) => {
                     row_count += 1;
                     if let Some(group) = self.groups.iter().find(|g| g.id == *gid) {
                         if !group.collapsed {
-                            // Normal groups list live windows; TmuxSystem
-                            // groups list one row per session-name member.
+                            // Normal groups list live, shown windows;
+                            // TmuxSystem groups list one row per
+                            // session-name member.
                             row_count += match group.kind {
-                                GroupKind::Normal => group.live_count(),
+                                GroupKind::Normal => group
+                                    .live_wids()
+                                    .iter()
+                                    .filter(|w| !self.hidden_wids.contains(w))
+                                    .count(),
                                 GroupKind::TmuxSystem => group.members.len(),
                             };
                         }
@@ -3309,6 +3393,16 @@ fn get_window_desktop(
     }
 }
 
+/// True while the X server still has window `wid` (it has not been
+/// destroyed). One GetWindowAttributes round trip; a BadWindow error
+/// means the window is gone.
+fn window_exists(conn: &impl Connection, wid: u32) -> bool {
+    conn.get_window_attributes(wid)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+        .is_some()
+}
+
 fn is_normal_window(
     conn: &impl Connection,
     wid: u32,
@@ -3572,6 +3666,14 @@ fn refresh_items(
     let prior_wids: HashSet<u32> = app.items.iter().map(|i| i.wid).collect();
 
     let mut live_wids = HashSet::new();
+    // The same windows as `live_wids`, in `_NET_CLIENT_LIST` order (the
+    // order the WM mapped them). New rows are appended in this order so
+    // placement is deterministic; iterating the HashSet would shuffle it.
+    let mut visible_wids: Vec<u32> = Vec::new();
+    // Tracked windows that still exist but are not shown this refresh
+    // (see `App::hidden_wids`). Filled for other-desktop windows in the
+    // loop below and for client-list dropouts after it.
+    let mut retained_wids: HashSet<u32> = HashSet::new();
     let mut new_items = Vec::new();
     let mut color_idx = 0usize;
     // Multiple windows can share a PID (e.g. every gnome-terminal window
@@ -3584,19 +3686,22 @@ fn refresh_items(
     // write-suppression baseline for the stamp pass below.
     let mut stamped_sessions: HashMap<u32, String> = HashMap::new();
 
-    for wid in wids {
+    for &wid in &wids {
         if wid == app.our_wid {
             continue;
-        }
-        match get_window_desktop(conn, wid, atoms) {
-            Ok(Some(d)) if d != current_desktop => continue,
-            _ => {}
         }
         if !is_normal_window(conn, wid, atoms).unwrap_or(true) {
             continue;
         }
+        // A window on another desktop is not shown, but it is not gone:
+        // keep its slot so a desktop round trip can't reorder the sidebar.
+        if matches!(get_window_desktop(conn, wid, atoms), Ok(Some(d)) if d != current_desktop) {
+            retained_wids.insert(wid);
+            continue;
+        }
 
         live_wids.insert(wid);
+        visible_wids.push(wid);
 
         // Subscribe to property changes on this window once, so title edits
         // and other updates land in the main event loop without polling.
@@ -3643,6 +3748,27 @@ fn refresh_items(
             pid: pid_opt,
             ptm_id,
         });
+    }
+
+    // A tracked window missing from `_NET_CLIENT_LIST` is only gone if the
+    // X server no longer has it. During a WM restart (`cinnamon --replace`)
+    // every client drops out of the list for a moment while the windows
+    // themselves live on; treating that as a close used to evict and then
+    // re-append every row, scrambling the user's order.
+    let in_client_list: HashSet<u32> = wids.iter().copied().collect();
+    let tracked: Vec<u32> = app
+        .display_order
+        .iter()
+        .filter_map(|s| match s {
+            DisplaySlot::Window(w) => Some(*w),
+            _ => None,
+        })
+        .chain(app.groups.iter().flat_map(|g| g.live_wids()))
+        .collect();
+    for wid in tracked {
+        if !in_client_list.contains(&wid) && window_exists(conn, wid) {
+            retained_wids.insert(wid);
+        }
     }
 
     // Live tmux sessions feed three downstream paths:
@@ -3759,19 +3885,7 @@ fn refresh_items(
         set_window_ptm_session(conn, *wid, atoms, &uuid);
     }
 
-    // FM-2 fix (Phase 2c): preserve members whose live wid disappeared as
-    // GHOSTS rather than removing them. This means a group whose windows
-    // briefly close (e.g. closing then reopening a terminal) will not
-    // collapse to zero-members and trigger the wipe path.
-    for group in &mut app.groups {
-        for member in &mut group.members {
-            if let Some(wid) = member.live_wid {
-                if !live_wids.contains(&wid) {
-                    member.live_wid = None;
-                }
-            }
-        }
-    }
+    app.ghost_departed_members(&visible_wids, &retained_wids);
 
     // Re-match: only NEWLY-APPEARED wids (not already placed anywhere) get
     // offered to ghost slots. Wids that are currently ungrouped — including
@@ -3786,7 +3900,7 @@ fn refresh_items(
             _ => None,
         }))
         .collect();
-    for wid in &live_wids {
+    for wid in &visible_wids {
         if already_known.contains(wid) {
             continue;
         }
@@ -3885,7 +3999,8 @@ fn refresh_items(
     // Drop subscription bookkeeping for wids that have gone away.
     // (X11 already stopped delivering events for the destroyed window; we just
     // prune our HashSet so a wid that's later re-used gets a fresh subscribe.)
-    app.subscribed_wids.retain(|w| live_wids.contains(w));
+    app.subscribed_wids
+        .retain(|w| live_wids.contains(w) || retained_wids.contains(w));
 
     // Tmux sessions: surface ALL live sessions (attached + orphan) inside
     // the TmuxSystem group, if one exists. The group itself is auto-created
@@ -3900,33 +4015,7 @@ fn refresh_items(
         sync_system_group_members(group, &live_session_names);
     }
 
-    // Remove dead entries from display_order.
-    app.display_order.retain(|slot| match slot {
-        DisplaySlot::Window(wid) => live_wids.contains(wid),
-        DisplaySlot::Group(gid) => app.groups.iter().any(|g| g.id == *gid),
-    });
-
-    // Collect wids already tracked (live members of groups + ungrouped
-    // entries in display_order). Ghost members (live_wid: None) are not
-    // included — by construction, no live wid can match a ghost.
-    let mut known_wids = HashSet::new();
-    for slot in &app.display_order {
-        if let DisplaySlot::Window(wid) = slot {
-            known_wids.insert(*wid);
-        }
-    }
-    for group in &app.groups {
-        for wid in group.live_wids() {
-            known_wids.insert(wid);
-        }
-    }
-
-    // Add new wids to display_order
-    for wid in &live_wids {
-        if !known_wids.contains(wid) {
-            app.display_order.push(DisplaySlot::Window(*wid));
-        }
-    }
+    app.sync_display_order(&visible_wids, &retained_wids);
 
     // Update active window
     app.active_wid = get_active_window(conn, root, atoms).unwrap_or(None);
@@ -10194,6 +10283,130 @@ mod tests {
         app.toggle_collapse(0); // expand
         assert_eq!(app.display_rows.len(), 2);
         assert!(matches!(app.display_rows[1], DisplayRow::Window { wid: 1, group_id: Some(0) }));
+    }
+
+    // ── Order stability across desktop switches / WM restarts ──
+    //
+    // Repro (tests/e2e/order_survives_desktop_switch.sh): ungrouped rows
+    // were evicted from display_order whenever their window left the
+    // current desktop (or dropped out of _NET_CLIENT_LIST during a WM
+    // restart), then re-appended in HashSet order on return — scrambling
+    // the user's hand-arranged sidebar.
+
+    fn ungrouped_order(app: &App) -> Vec<u32> {
+        app.display_order
+            .iter()
+            .filter_map(|s| match s {
+                DisplaySlot::Window(w) => Some(*w),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn row_wids(app: &App) -> Vec<u32> {
+        app.display_rows
+            .iter()
+            .filter_map(|r| match r {
+                DisplayRow::Window { wid, .. } => Some(*wid),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn desktop_round_trip_preserves_ungrouped_order() {
+        let mut app = make_app();
+        // The user's hand-arranged order differs from client-list order.
+        for w in [3, 1, 4, 2] {
+            add_item(&mut app, w, "w");
+        }
+        // Switch away: none visible, all four still exist elsewhere.
+        let away: HashSet<u32> = [1, 2, 3, 4].into_iter().collect();
+        app.ghost_departed_members(&[], &away);
+        app.sync_display_order(&[], &away);
+        app.build_display_rows();
+        assert_eq!(ungrouped_order(&app), vec![3, 1, 4, 2], "slots kept while away");
+        assert!(app.display_rows.is_empty(), "off-desktop rows are hidden");
+        // Switch back.
+        app.ghost_departed_members(&[1, 2, 3, 4], &HashSet::new());
+        app.sync_display_order(&[1, 2, 3, 4], &HashSet::new());
+        app.build_display_rows();
+        assert_eq!(ungrouped_order(&app), vec![3, 1, 4, 2]);
+        assert_eq!(row_wids(&app), vec![3, 1, 4, 2]);
+    }
+
+    #[test]
+    fn new_windows_append_in_client_list_order() {
+        let mut app = make_app();
+        add_item(&mut app, 7, "existing");
+        let client_list = [7, 50, 10, 40, 20, 30];
+        app.sync_display_order(&client_list, &HashSet::new());
+        assert_eq!(ungrouped_order(&app), vec![7, 50, 10, 40, 20, 30]);
+    }
+
+    #[test]
+    fn retained_group_member_stays_bound_and_hidden() {
+        let mut app = make_app();
+        add_item(&mut app, 1, "A");
+        add_item(&mut app, 2, "B");
+        let gid = app.create_group(1);
+        app.add_to_group(gid, 2);
+        // Window 1 moved to another desktop; window 2 still here.
+        let retained: HashSet<u32> = [1].into_iter().collect();
+        app.ghost_departed_members(&[2], &retained);
+        app.sync_display_order(&[2], &retained);
+        app.build_display_rows();
+        let g = app.groups.iter().find(|g| g.id == gid).unwrap();
+        assert_eq!(g.members[0].live_wid, Some(1), "not ghosted while it exists");
+        assert_eq!(row_wids(&app), vec![2], "but its row is hidden");
+    }
+
+    #[test]
+    fn destroyed_window_is_dropped_and_ghosted() {
+        let mut app = make_app();
+        add_item(&mut app, 1, "A");
+        add_item(&mut app, 2, "B");
+        add_item(&mut app, 3, "C");
+        let gid = app.create_group(1);
+        // Windows 1 and 3 were closed (not visible, not retained).
+        app.ghost_departed_members(&[2], &HashSet::new());
+        app.sync_display_order(&[2], &HashSet::new());
+        app.build_display_rows();
+        assert_eq!(ungrouped_order(&app), vec![2]);
+        let g = app.groups.iter().find(|g| g.id == gid).unwrap();
+        assert_eq!(g.members[0].live_wid, None);
+        assert!(app.hidden_wids.is_empty());
+    }
+
+    #[test]
+    fn hidden_slot_does_not_shift_drop_position() {
+        let mut app = make_app();
+        for w in [1, 2, 3, 4] {
+            add_item(&mut app, w, "w");
+        }
+        app.hidden_wids.insert(1);
+        app.build_display_rows();
+        assert_eq!(row_wids(&app), vec![2, 3, 4]);
+        // Drag 4 (row 2) to just before 3 (row 1).
+        app.apply_drop_target(2, DropTarget::InsertBefore(1));
+        assert_eq!(row_wids(&app), vec![2, 4, 3]);
+    }
+
+    #[test]
+    fn hidden_group_member_does_not_shift_drop_position() {
+        let mut app = make_app();
+        for w in [1, 2, 3, 4, 5] {
+            add_item(&mut app, w, "w");
+        }
+        let gid = app.create_group(1);
+        app.add_to_group(gid, 2);
+        app.hidden_wids.insert(1);
+        app.build_display_rows();
+        // Rows: header, 2, 3, 4, 5.
+        assert_eq!(row_wids(&app), vec![2, 3, 4, 5]);
+        // Drag 5 (row 4) to just before 4 (row 3).
+        app.apply_drop_target(4, DropTarget::InsertBefore(3));
+        assert_eq!(row_wids(&app), vec![2, 3, 5, 4]);
     }
 
     // ── Hit testing + responsive layout ──

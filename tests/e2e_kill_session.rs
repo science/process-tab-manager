@@ -200,3 +200,13 @@ fn geometry_roundtrips_across_restart_under_reparenting_wm() {
         out
     );
 }
+
+#[test]
+fn sidebar_order_survives_desktop_switch_and_wm_restart() {
+    let (ok, out) = run_e2e_script("order_survives_desktop_switch.sh");
+    assert!(
+        ok,
+        "ungrouped row order should survive a desktop round trip and a WM restart\n{}",
+        out
+    );
+}

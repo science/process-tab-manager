@@ -6,50 +6,295 @@ use x11rb::protocol::Event;
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::COPY_DEPTH_FROM_PARENT;
 
-// Layout constants
-const WIN_W: u16 = 250;
-const WIN_H: u16 = 600;
-const ITEM_MARGIN: i16 = 8; // margin on each side
-const ITEM_H: u16 = 28;
-const ITEM_SPACING: i16 = 2;
-const HEADER_H: u16 = ITEM_H; // "+ New terminal" button row at the top
-const ITEM_Y_START: i16 = HEADER_H as i16 + ITEM_SPACING + 8;
-const DRAG_THRESHOLD: i16 = 5;
+// Layout constants — BASE sizes at 96 DPI (scale 1.0).
+//
+// Nothing outside `Metrics::for_scale` should read these directly: every
+// layout, hit-test and draw path goes through a `Metrics` value so the whole
+// UI grows together on HiDPI displays. `Metrics::default()` reproduces these
+// numbers exactly, so a 96-DPI machine renders pixel-identically to the
+// pre-scaling layout.
+const BASE_FONT_PX: u16 = 13;
+const BASE_WIN_W: u16 = 250;
+const BASE_WIN_H: u16 = 600;
+const BASE_ITEM_MARGIN: i16 = 8; // margin on each side
+const BASE_ITEM_H: u16 = 28;
+const BASE_ITEM_SPACING: i16 = 2;
+const BASE_DRAG_THRESHOLD: i16 = 5;
+const BASE_GROUP_INDENT: i16 = 16;
+const BASE_MENU_ITEM_H: u16 = 24;
+const BASE_MENU_PADDING: i16 = 4;
+const BASE_MENU_MIN_W: u16 = 180;
+const BASE_CONFIRM_MIN_W: u16 = 240;
+const BASE_CONFIRM_BUTTON_H: u16 = 26;
+const BASE_CONFIRM_BUTTON_W: u16 = 64;
+const BASE_CONFIRM_PADDING: i16 = 12;
+const BASE_TOP_BUTTON_GAP: i16 = 4;
+const BASE_CHAR_WIDTH: i16 = 8; // approximate for Nimbus Mono L 13px
+/// Offset from a row's vertical centre to the text baseline. 4 px centres
+/// Nimbus Mono L 13px (ascent 10, descent 3) in its row.
+const BASE_TEXT_DY: i16 = 4;
 /// Rows scrolled up past this line (just below the header buttons) are
 /// clipped and not clickable. Measured up from `App::list_top`.
-const LIST_CLIP_GAP: i16 = 4;
+const BASE_LIST_CLIP_GAP: i16 = 4;
 /// Empty space kept below the last row when scrolled to the bottom.
-const SCROLL_BOTTOM_PAD: i16 = 6;
-/// One mouse-wheel notch scrolls two rows.
-const WHEEL_SCROLL_PX: i16 = 2 * (ITEM_H as i16 + ITEM_SPACING);
-/// While dragging, a pointer within this distance of the list's top or
-/// bottom edge scrolls the list one row per 250 ms save tick.
-const DRAG_AUTOSCROLL_EDGE: i16 = ITEM_H as i16;
-const DRAG_AUTOSCROLL_PX: i16 = ITEM_H as i16 + ITEM_SPACING;
-const SCROLLBAR_W: u16 = 3;
-const SCROLLBAR_MIN_THUMB: i16 = 16;
-const GROUP_INDENT: i16 = 16;
-const MENU_ITEM_H: u16 = 24;
-const MENU_PADDING: i16 = 4;
-const MENU_MIN_W: u16 = 180;
-const CONFIRM_MIN_W: u16 = 240;
-const CONFIRM_BUTTON_H: u16 = 26;
-const CONFIRM_BUTTON_W: u16 = 64;
-const CONFIRM_PADDING: i16 = 12;
-const TOP_BUTTON_GAP: i16 = 4;
-const CHAR_WIDTH: i16 = 8; // approximate for Nimbus Mono L 13px
+const BASE_SCROLL_BOTTOM_PAD: i16 = 6;
+const BASE_SCROLLBAR_W: i16 = 3;
+const BASE_SCROLLBAR_MIN_THUMB: i16 = 16;
+/// One mouse-wheel notch scrolls this many rows.
+const WHEEL_SCROLL_ROWS: i16 = 2;
 /// Width of the right-edge band on session rows that responds to a click as
 /// "close this session". The renderer paints "x" inside this band; label
 /// truncation uses this same width as its right-edge reserve.
-const SESSION_CLOSE_BAND_WIDTH: i16 = 16;
+const BASE_SESSION_CLOSE_BAND_WIDTH: i16 = 16;
 
 /// Sidebar health banner sits ABOVE the "+ New terminal" header row when
 /// PTM has detected a spawn-related problem. Hidden (zero-height) when
 /// `HealthState::Healthy`, so a healthy PTM keeps the same layout as
 /// pre-Cluster-6.
-const HEALTH_BANNER_H: u16 = 18;
+const BASE_HEALTH_BANNER_H: u16 = 18;
 /// Gap between banner row and the header button row below it.
-const HEALTH_BANNER_GAP: i16 = 2;
+const BASE_HEALTH_BANNER_GAP: i16 = 2;
+
+// Health popup (Cluster 6) base sizes.
+const BASE_HEALTH_POPUP_W: u16 = 380;
+const BASE_HEALTH_POPUP_PADDING: i16 = 12;
+const BASE_HEALTH_POPUP_LINE_H: i16 = 18;
+const BASE_HEALTH_POPUP_FIX_BUTTON_H: u16 = 24;
+const BASE_HEALTH_POPUP_FIX_BUTTON_W: u16 = 130;
+const BASE_HEALTH_POPUP_DISMISS_BUTTON_H: u16 = 26;
+const BASE_HEALTH_POPUP_GAP: i16 = 8;
+
+// ── HiDPI scaling ──
+//
+// PTM draws with core X11 fonts and fixed pixel sizes, so on its own it
+// ignores the desktop's text-scaling setting. Desktops (GNOME, Cinnamon,
+// MATE, XFCE, KDE) all publish that setting as `Xft.dpi` in the X resource
+// database — the `RESOURCE_MANAGER` string property on the root window,
+// which `xrdb -query` prints. GTK/Qt/browser apps size their text from it,
+// so reading it makes PTM match the user's terminal. `PTM_SCALE` overrides
+// the detected value for machines where auto-detection is wrong.
+
+/// The DPI that corresponds to scale 1.0 (X11 / Xft convention).
+const BASE_DPI: f32 = 96.0;
+/// Clamp range for the scale factor. Keeps a typo'd PTM_SCALE=15 or a
+/// bogus Xft.dpi from producing an unusable multi-thousand-pixel sidebar.
+const MIN_SCALE: f32 = 0.5;
+const MAX_SCALE: f32 = 4.0;
+
+/// Extract `Xft.dpi` from the X resource database text (the contents of
+/// the root window's `RESOURCE_MANAGER` property: `name:\tvalue` lines).
+/// Returns None if absent, unparseable, or not positive. Pure.
+fn parse_xft_dpi(resources: &str) -> Option<f32> {
+    resources.lines().find_map(|line| {
+        let value = line.strip_prefix("Xft.dpi:")?;
+        let dpi: f32 = value.trim().parse().ok()?;
+        (dpi.is_finite() && dpi > 0.0).then_some(dpi)
+    })
+}
+
+/// Pick the UI scale factor. A valid `PTM_SCALE` value (`env_override`)
+/// wins; otherwise `xft_dpi / 96`; otherwise 1.0. Result is clamped to
+/// [MIN_SCALE, MAX_SCALE]. An unparseable or non-positive override is
+/// ignored (falls through to Xft.dpi) rather than treated as an error. Pure.
+fn resolve_scale(env_override: Option<&str>, xft_dpi: Option<f32>) -> f32 {
+    let from_env = env_override
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0);
+    let scale = from_env
+        .or_else(|| xft_dpi.map(|dpi| dpi / BASE_DPI))
+        .unwrap_or(1.0);
+    scale.clamp(MIN_SCALE, MAX_SCALE)
+}
+
+/// Read `Xft.dpi` from the root window's `RESOURCE_MANAGER` property.
+/// None when the property is missing (e.g. a bare Xvfb with no xrdb) or
+/// has no `Xft.dpi` line.
+fn query_xft_dpi(conn: &impl Connection, root: Window) -> Option<f32> {
+    let reply = conn
+        .get_property(
+            false,
+            root,
+            AtomEnum::RESOURCE_MANAGER,
+            AtomEnum::STRING,
+            0,
+            // Length is in 32-bit units; 64 KiB is far more than any real
+            // resource database.
+            16 * 1024,
+        )
+        .ok()?
+        .reply()
+        .ok()?;
+    parse_xft_dpi(&String::from_utf8_lossy(&reply.value))
+}
+
+/// Scale a base pixel size. Rounds to nearest; a positive base never
+/// rounds down to 0 (a 1 px border stays visible at small scales).
+fn scale_px(base: i16, scale: f32) -> i16 {
+    if base <= 0 {
+        return base;
+    }
+    ((base as f32 * scale).round() as i16).max(1)
+}
+
+fn scale_px_u(base: u16, scale: f32) -> u16 {
+    scale_px(base as i16, scale) as u16
+}
+
+/// Every pixel size the layout uses, already multiplied by the UI scale.
+/// One value lives on `App` (`app.metrics`) and is the single source of
+/// truth for both hit-testing and drawing, so the two can't disagree.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Metrics {
+    scale: f32,
+    font_px: u16,
+    win_w: u16,
+    win_h: u16,
+    item_margin: i16,
+    item_h: u16,
+    item_spacing: i16,
+    /// "+ New terminal" button row at the top; same height as a row.
+    header_h: u16,
+    item_y_start: i16,
+    drag_threshold: i16,
+    group_indent: i16,
+    menu_item_h: u16,
+    menu_padding: i16,
+    menu_min_w: u16,
+    confirm_min_w: u16,
+    confirm_button_h: u16,
+    confirm_button_w: u16,
+    confirm_padding: i16,
+    top_button_gap: i16,
+    /// Advance width of one glyph (the font is monospace).
+    char_width: i16,
+    /// Offset from a row's vertical centre to the text baseline.
+    text_dy: i16,
+    session_close_band_width: i16,
+    health_banner_h: u16,
+    health_banner_gap: i16,
+    health_popup_w: u16,
+    health_popup_padding: i16,
+    health_popup_line_h: i16,
+    health_popup_fix_button_h: u16,
+    health_popup_fix_button_w: u16,
+    health_popup_dismiss_button_h: u16,
+    health_popup_gap: i16,
+}
+
+impl Default for Metrics {
+    fn default() -> Self {
+        Metrics::for_scale(1.0)
+    }
+}
+
+impl Metrics {
+    /// Metrics with every base size multiplied by `scale`. `char_width`
+    /// and `text_dy` are estimates here; `with_font` replaces them with
+    /// the real glyph metrics once the font is open.
+    fn for_scale(scale: f32) -> Self {
+        let p = |v: i16| scale_px(v, scale);
+        let pu = |v: u16| scale_px_u(v, scale);
+        let item_h = pu(BASE_ITEM_H);
+        let item_spacing = p(BASE_ITEM_SPACING);
+        let header_h = item_h;
+        Metrics {
+            scale,
+            font_px: pu(BASE_FONT_PX),
+            win_w: pu(BASE_WIN_W),
+            win_h: pu(BASE_WIN_H),
+            item_margin: p(BASE_ITEM_MARGIN),
+            item_h,
+            item_spacing,
+            header_h,
+            item_y_start: header_h as i16 + item_spacing + p(8),
+            drag_threshold: p(BASE_DRAG_THRESHOLD),
+            group_indent: p(BASE_GROUP_INDENT),
+            menu_item_h: pu(BASE_MENU_ITEM_H),
+            menu_padding: p(BASE_MENU_PADDING),
+            menu_min_w: pu(BASE_MENU_MIN_W),
+            confirm_min_w: pu(BASE_CONFIRM_MIN_W),
+            confirm_button_h: pu(BASE_CONFIRM_BUTTON_H),
+            confirm_button_w: pu(BASE_CONFIRM_BUTTON_W),
+            confirm_padding: p(BASE_CONFIRM_PADDING),
+            top_button_gap: p(BASE_TOP_BUTTON_GAP),
+            char_width: p(BASE_CHAR_WIDTH),
+            text_dy: p(BASE_TEXT_DY),
+            session_close_band_width: p(BASE_SESSION_CLOSE_BAND_WIDTH),
+            health_banner_h: pu(BASE_HEALTH_BANNER_H),
+            health_banner_gap: p(BASE_HEALTH_BANNER_GAP),
+            health_popup_w: pu(BASE_HEALTH_POPUP_W),
+            health_popup_padding: p(BASE_HEALTH_POPUP_PADDING),
+            health_popup_line_h: p(BASE_HEALTH_POPUP_LINE_H),
+            health_popup_fix_button_h: pu(BASE_HEALTH_POPUP_FIX_BUTTON_H),
+            health_popup_fix_button_w: pu(BASE_HEALTH_POPUP_FIX_BUTTON_W),
+            health_popup_dismiss_button_h: pu(BASE_HEALTH_POPUP_DISMISS_BUTTON_H),
+            health_popup_gap: p(BASE_HEALTH_POPUP_GAP),
+        }
+    }
+
+    /// Replace the estimated glyph metrics with the opened font's real
+    /// ones (from QueryFont). Values that make no sense (zero width, no
+    /// ascent) are ignored so a broken font reply can't zero the layout.
+    fn with_font(mut self, char_width: i16, ascent: i16, descent: i16) -> Self {
+        if char_width > 0 {
+            self.char_width = char_width;
+        }
+        if ascent > 0 && descent >= 0 {
+            // Baseline = row centre + half the (ascent - descent) gap,
+            // rounded up — this visually centres the glyph box.
+            self.text_dy = (ascent - descent + 1) / 2;
+        }
+        self
+    }
+
+    /// Scale an ad-hoc base pixel offset (paddings, stripe widths) that
+    /// doesn't warrant its own named field.
+    fn px(&self, base: i16) -> i16 {
+        scale_px(base, self.scale)
+    }
+
+    /// Characters per wrapped line in the health popup body.
+    fn health_popup_body_cols(&self) -> usize {
+        let usable = self.health_popup_w as i16 - self.health_popup_padding * 2;
+        (usable / self.char_width.max(1)).max(1) as usize
+    }
+}
+
+/// XLFD font names to try, in order, for a `px`-pixel UI font. Nimbus
+/// Mono L is scalable (any pixel size); misc-fixed only exists in a few
+/// bitmap sizes, so its scaled request may fail; the last entry is the
+/// exact legacy 13 px fixed font that every X server ships. Pure.
+fn font_xlfd_candidates(px: u16) -> Vec<String> {
+    vec![
+        format!("-urw-nimbus mono l-regular-r-normal--{}-*-*-*-*-*-iso8859-1", px),
+        format!("-misc-fixed-medium-r-normal--{}-*-*-*-c-*-iso8859-1", px),
+        "-misc-fixed-medium-r-normal--13-120-75-75-c-70-iso8859-1".to_string(),
+    ]
+}
+
+/// Open the UI font for `base` metrics. Returns the font, metrics refined
+/// by the font's real glyph sizes, and the XLFD name that opened. Each
+/// candidate is opened with `.check()` so a missing font (BadName) is
+/// detected here synchronously and the next candidate is tried.
+fn open_ui_font(
+    conn: &impl Connection,
+    base: Metrics,
+) -> Result<(Font, Metrics, String), Box<dyn std::error::Error>> {
+    let font = conn.generate_id()?;
+    let mut opened = None;
+    for name in font_xlfd_candidates(base.font_px) {
+        if conn.open_font(font, name.as_bytes())?.check().is_ok() {
+            opened = Some(name);
+            break;
+        }
+    }
+    let name = opened.ok_or("no usable X11 font (tried Nimbus Mono L and misc-fixed)")?;
+    let metrics = match conn.query_font(font)?.reply() {
+        Ok(q) => base.with_font(q.max_bounds.character_width, q.font_ascent, q.font_descent),
+        Err(_) => base,
+    };
+    Ok((font, metrics, name))
+}
 
 // Colors — OneDark-inspired palette
 const BG_COLOR: u32 = 0x282c34;
@@ -1111,6 +1356,7 @@ const NOTIFY_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(60);
 /// One-shot flag for "notify-send is missing" stderr noise: we log
 /// the absence once per process and never again, so a libnotify-less
 /// system doesn't print a warning every transition.
+#[cfg(not(test))]
 static NOTIFY_SEND_MISSING_LOGGED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -1155,15 +1401,51 @@ fn decide_notify(
     }
 }
 
+/// Notification title + urgency for a health state; None for Healthy
+/// (recovery doesn't earn a toast).
+fn notify_title_and_urgency(state: HealthState) -> Option<(&'static str, &'static str)> {
+    match state {
+        HealthState::Broken => Some(("PTM: terminals not opening", "critical")),
+        HealthState::Degraded => Some(("PTM: terminal spawn slow", "normal")),
+        HealthState::Healthy => None,
+    }
+}
+
+// Test double for `fire_notify_send`. Unit tests drive the health board
+// through real Broken/Degraded transitions; with the real implementation
+// every `cargo test` popped a critical "PTM: terminals not opening" toast
+// on the developer's desktop. In test builds the would-be notification is
+// recorded per test thread instead, so tests can still assert on it.
+#[cfg(test)]
+thread_local! {
+    static TEST_NOTIFICATIONS: std::cell::RefCell<Vec<(String, String)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Drain the (title, summary) pairs `fire_notify_send` recorded on this
+/// test thread.
+#[cfg(test)]
+fn take_test_notifications() -> Vec<(String, String)> {
+    TEST_NOTIFICATIONS.with(|n| std::mem::take(&mut *n.borrow_mut()))
+}
+
+#[cfg(test)]
+fn fire_notify_send(new_state: HealthState, summary: &str) -> bool {
+    let Some((title, _urgency)) = notify_title_and_urgency(new_state) else {
+        return false;
+    };
+    TEST_NOTIFICATIONS.with(|n| n.borrow_mut().push((title.to_string(), summary.to_string())));
+    true
+}
+
 /// Shell out to `notify-send` for a Degraded/Broken transition.
 /// Returns `true` if the spawn succeeded (the notification daemon
 /// may still reject it — we don't wait). Missing `notify-send` logs
 /// once and is otherwise silent.
+#[cfg(not(test))]
 fn fire_notify_send(new_state: HealthState, summary: &str) -> bool {
-    let (title, urgency) = match new_state {
-        HealthState::Broken => ("PTM: terminals not opening", "critical"),
-        HealthState::Degraded => ("PTM: terminal spawn slow", "normal"),
-        HealthState::Healthy => return false,
+    let Some((title, urgency)) = notify_title_and_urgency(new_state) else {
+        return false;
     };
     let result = std::process::Command::new("notify-send")
         .args([
@@ -1962,6 +2244,11 @@ struct App {
     /// `0..=max_scroll()`; every row position goes through `row_y`, which
     /// subtracts it, so hit-testing and drop targeting follow the scroll.
     scroll_offset: i16,
+    /// Pixel sizes for the whole layout at the current UI scale. The one
+    /// source of truth for hit-testing AND drawing. `App::new` starts at
+    /// scale 1.0 (the legacy 96-DPI layout); `main` replaces it with the
+    /// detected scale + real font metrics before the first paint.
+    metrics: Metrics,
 }
 
 /// How long a successful-drop row highlight stays visible before fading out.
@@ -1992,8 +2279,8 @@ impl App {
             drag: None,
             x: 0,
             y: 0,
-            width: WIN_W,
-            height: WIN_H,
+            width: BASE_WIN_W,
+            height: BASE_WIN_H,
             our_wid,
             subscribed_wids: HashSet::new(),
             spawned_children: Vec::new(),
@@ -2011,6 +2298,7 @@ impl App {
             frame_heal_attempts: 0,
             hidden_wids: HashSet::new(),
             scroll_offset: 0,
+            metrics: Metrics::default(),
         }
     }
 
@@ -2026,16 +2314,18 @@ impl App {
     }
 
     fn hit_test_header_button(&self, y: i16) -> bool {
+        let m = self.metrics;
         let off = self.banner_height();
-        y >= off && y < off + HEADER_H as i16
+        y >= off && y < off + m.header_h as i16
     }
 
     /// Vertical offset that all sidebar content sits below. Zero when
     /// the health board is `Healthy` (no banner — layout unchanged);
     /// otherwise the banner row height plus a small bottom gap.
     fn banner_height(&self) -> i16 {
+        let m = self.metrics;
         if self.banner_visible() {
-            HEALTH_BANNER_H as i16 + HEALTH_BANNER_GAP
+            m.health_banner_h as i16 + m.health_banner_gap
         } else {
             0
         }
@@ -2056,11 +2346,12 @@ impl App {
     /// false when the banner is hidden (the row has zero height).
     #[allow(dead_code)] // popup dispatch wired up by Commit 3
     fn hit_test_health_banner(&self, x: i16, y: i16) -> bool {
+        let m = self.metrics;
         if !self.banner_visible() {
             return false;
         }
         let w = self.width as i16;
-        x >= 0 && x < w && y >= 0 && y < HEALTH_BANNER_H as i16
+        x >= 0 && x < w && y >= 0 && y < m.health_banner_h as i16
     }
 
     /// Apply a failure observation to the health board. Computes the
@@ -2136,6 +2427,7 @@ impl App {
             return None;
         }
         let (left, right_opt) = top_buttons_layout(
+            &self.metrics,
             self.tmux_available,
             self.width,
             self.banner_height(),
@@ -2236,26 +2528,35 @@ impl App {
 
     // ── Scrolling ──
 
+    /// Vertical distance between the tops of consecutive rows.
+    fn row_pitch(&self) -> i16 {
+        self.metrics.item_h as i16 + self.metrics.item_spacing
+    }
+
     /// Unscrolled y of row 0: just below the header buttons (and the
     /// health banner, when shown).
     fn list_top(&self) -> i16 {
-        ITEM_Y_START + self.banner_height()
+        self.metrics.item_y_start + self.banner_height()
     }
 
     /// Top edge of the scrolling viewport. Anything above it belongs to
     /// the fixed header; rows scrolled up past it are clipped.
     fn list_clip_top(&self) -> i16 {
-        self.list_top() - LIST_CLIP_GAP
+        self.list_top() - self.metrics.px(BASE_LIST_CLIP_GAP)
+    }
+
+    /// Empty space kept below the last row when scrolled to the bottom.
+    fn scroll_bottom_pad(&self) -> i16 {
+        self.metrics.px(BASE_SCROLL_BOTTOM_PAD)
     }
 
     /// Largest useful `scroll_offset`: the one that brings the last row
-    /// (plus `SCROLL_BOTTOM_PAD`) to the bottom of the window. Zero when
+    /// (plus `scroll_bottom_pad`) to the bottom of the window. Zero when
     /// every row fits.
     fn max_scroll(&self) -> i16 {
-        let pitch = (ITEM_H as i32) + ITEM_SPACING as i32;
         let content_bottom = self.list_top() as i32
-            + self.display_rows.len() as i32 * pitch
-            + SCROLL_BOTTOM_PAD as i32;
+            + self.display_rows.len() as i32 * self.row_pitch() as i32
+            + self.scroll_bottom_pad() as i32;
         (content_bottom - self.height as i32).clamp(0, i16::MAX as i32) as i16
     }
 
@@ -2279,34 +2580,48 @@ impl App {
         self.clamp_scroll();
     }
 
+    /// Scroll delta for a mouse-wheel button press: X reports wheel up as
+    /// button 4 and wheel down as button 5. None for every other button.
+    fn wheel_scroll_delta(&self, button: u8) -> Option<i16> {
+        let step = WHEEL_SCROLL_ROWS * self.row_pitch();
+        match button {
+            4 => Some(-step),
+            5 => Some(step),
+            _ => None,
+        }
+    }
+
     /// Scrollbar thumb as `(y, height)`, or None when the list fits. The
-    /// track runs from `list_clip_top` to `SCROLL_BOTTOM_PAD` above the
+    /// track runs from `list_clip_top` to `scroll_bottom_pad` above the
     /// window bottom; thumb size is the visible fraction of the content.
     fn scrollbar_thumb(&self) -> Option<(i16, u16)> {
         let max = self.max_scroll() as i32;
         if max == 0 {
             return None;
         }
+        let min_thumb = self.metrics.px(BASE_SCROLLBAR_MIN_THUMB) as i32;
         let track_top = self.list_clip_top() as i32;
-        let track_h = self.height as i32 - SCROLL_BOTTOM_PAD as i32 - track_top;
-        if track_h < SCROLLBAR_MIN_THUMB as i32 {
+        let track_h = self.height as i32 - self.scroll_bottom_pad() as i32 - track_top;
+        if track_h < min_thumb {
             return None;
         }
         let viewport_h = self.height as i32 - track_top;
         let content_h = viewport_h + max;
-        let thumb_h = (track_h * viewport_h / content_h).clamp(SCROLLBAR_MIN_THUMB as i32, track_h);
+        let thumb_h = (track_h * viewport_h / content_h).clamp(min_thumb, track_h);
         let y = track_top + (track_h - thumb_h) * self.scroll_offset as i32 / max;
         Some((y as i16, thumb_h as u16))
     }
 
-    /// Scroll step for a drag whose pointer is at `y`: negative near (or
-    /// above) the top of the list, positive near (or below) the bottom,
-    /// zero elsewhere.
+    /// Scroll step for a drag whose pointer is at `y`: one row up when
+    /// within a row height of (or above) the top of the list, one row
+    /// down near (or below) the bottom, zero elsewhere. Applied once per
+    /// 250 ms save tick.
     fn drag_autoscroll_delta(&self, y: i16) -> i16 {
-        if y < self.list_clip_top() + DRAG_AUTOSCROLL_EDGE {
-            -DRAG_AUTOSCROLL_PX
-        } else if y > self.height as i16 - DRAG_AUTOSCROLL_EDGE {
-            DRAG_AUTOSCROLL_PX
+        let edge = self.metrics.item_h as i16;
+        if y < self.list_clip_top() + edge {
+            -self.row_pitch()
+        } else if y > self.height as i16 - edge {
+            self.row_pitch()
         } else {
             0
         }
@@ -2376,25 +2691,29 @@ impl App {
     }
 
     fn item_x(&self) -> i16 {
-        ITEM_MARGIN
+        let m = self.metrics;
+        m.item_margin
     }
 
     fn item_w(&self) -> u16 {
-        (self.width as i16 - ITEM_MARGIN * 2).max(20) as u16
+        let m = self.metrics;
+        (self.width as i16 - m.item_margin * 2).max(20) as u16
     }
 
     fn row_y(&self, index: usize) -> i16 {
-        self.list_top() + (index as i16) * (ITEM_H as i16 + ITEM_SPACING) - self.scroll_offset
+        let m = self.metrics;
+        self.list_top() + (index as i16) * (m.item_h as i16 + m.item_spacing) - self.scroll_offset
     }
 
     fn hit_test_row(&self, y: i16) -> Option<usize> {
+        let m = self.metrics;
         // Rows scrolled up under the fixed header are clipped, not clickable.
         if y < self.list_clip_top() {
             return None;
         }
         for i in 0..self.display_rows.len() {
             let iy = self.row_y(i);
-            if y >= iy && y < iy + ITEM_H as i16 {
+            if y >= iy && y < iy + m.item_h as i16 {
                 return Some(i);
             }
         }
@@ -2402,8 +2721,9 @@ impl App {
     }
 
     fn drop_index_from_y(&self, y: i16) -> usize {
+        let m = self.metrics;
         for i in 0..self.display_rows.len() {
-            let mid = self.row_y(i) + (ITEM_H as i16 / 2);
+            let mid = self.row_y(i) + (m.item_h as i16 / 2);
             if y < mid {
                 return i;
             }
@@ -2961,6 +3281,7 @@ enum DropTarget {
 }
 
 fn classify_drop(app: &App, source_row: usize, current_y: i16) -> DropTarget {
+    let m = app.metrics;
     if source_row >= app.display_rows.len() {
         return DropTarget::NoOp;
     }
@@ -3005,7 +3326,7 @@ fn classify_drop(app: &App, source_row: usize, current_y: i16) -> DropTarget {
         let zone_bottom = if i + 1 < n {
             app.row_y(i + 1)
         } else {
-            app.row_y(i) + ITEM_H as i16 + ITEM_SPACING
+            app.row_y(i) + m.item_h as i16 + m.item_spacing
         };
         if current_y >= zone_top && current_y < zone_bottom {
             target_row_index = Some(i);
@@ -3018,7 +3339,7 @@ fn classify_drop(app: &App, source_row: usize, current_y: i16) -> DropTarget {
 
     let target_row = &app.display_rows[t];
     let zone_top = app.row_y(t);
-    let row_mid = zone_top + (ITEM_H as i16 / 2);
+    let row_mid = zone_top + (m.item_h as i16 / 2);
     let upper_half = current_y < row_mid;
 
     match target_row {
@@ -3098,18 +3419,19 @@ fn is_target_system_group(app: &App, gid: u32) -> bool {
 /// Used by both the renderer (T3.3) and tested separately so the indicator
 /// position can never silently diverge from the action location.
 fn indicator_y_for_target(app: &App, target: &DropTarget) -> i16 {
+    let m = app.metrics;
     let last_row_bottom = || {
         if app.display_rows.is_empty() {
-            ITEM_Y_START + app.banner_height()
+            m.item_y_start + app.banner_height()
         } else {
-            app.row_y(app.display_rows.len() - 1) + ITEM_H as i16 + (ITEM_SPACING / 2)
+            app.row_y(app.display_rows.len() - 1) + m.item_h as i16 + (m.item_spacing / 2)
         }
     };
     match target {
         DropTarget::NoOp => -1,
         DropTarget::InsertBefore(n) => {
             if *n < app.display_rows.len() {
-                app.row_y(*n) - (ITEM_SPACING / 2)
+                app.row_y(*n) - (m.item_spacing / 2)
             } else {
                 last_row_bottom()
             }
@@ -3130,17 +3452,17 @@ fn indicator_y_for_target(app: &App, target: &DropTarget) -> i16 {
             };
             let row = hr + 1 + at;
             if row < app.display_rows.len() {
-                app.row_y(row) - (ITEM_SPACING / 2)
+                app.row_y(row) - (m.item_spacing / 2)
             } else {
                 // Past the last member of this group → indicator below it.
                 let group = app.groups.iter().find(|g| g.id == *gid);
                 let live = group.map(|g| app.shown_member_count(g)).unwrap_or(0);
                 if live == 0 {
                     // Collapsed or empty group — indicator just below header.
-                    app.row_y(hr) + ITEM_H as i16 + (ITEM_SPACING / 2)
+                    app.row_y(hr) + m.item_h as i16 + (m.item_spacing / 2)
                 } else {
                     let last_member_row = hr + live;
-                    app.row_y(last_member_row) + ITEM_H as i16 + (ITEM_SPACING / 2)
+                    app.row_y(last_member_row) + m.item_h as i16 + (m.item_spacing / 2)
                 }
             }
         }
@@ -3160,6 +3482,7 @@ fn target_group_for_outline(target: &DropTarget) -> Option<u32> {
 /// row top through bottom of last visible member. Returns None if the group
 /// id isn't found in display_rows.
 fn group_outline_bounds(app: &App, gid: u32) -> Option<(i16, i16)> {
+    let m = app.metrics;
     let hr = app
         .display_rows
         .iter()
@@ -3173,7 +3496,7 @@ fn group_outline_bounds(app: &App, gid: u32) -> Option<(i16, i16)> {
         }
     }
     let top = app.row_y(hr);
-    let bottom = app.row_y(last_row) + ITEM_H as i16;
+    let bottom = app.row_y(last_row) + m.item_h as i16;
     Some((top, bottom))
 }
 
@@ -4145,16 +4468,6 @@ fn refresh_items(
     Ok(())
 }
 
-/// Scroll delta for a mouse-wheel button press: X reports wheel up as
-/// button 4 and wheel down as button 5. None for every other button.
-fn wheel_scroll_delta(button: u8) -> Option<i16> {
-    match button {
-        4 => Some(-WHEEL_SCROLL_PX),
-        5 => Some(WHEEL_SCROLL_PX),
-        _ => None,
-    }
-}
-
 /// Layout for the top-row buttons. Returns the left button's rect and the
 /// right button's rect (None when tmux isn't installed — left button takes
 /// the full width). Pure: width and banner_offset come in as parameters
@@ -4162,34 +4475,35 @@ fn wheel_scroll_delta(button: u8) -> Option<i16> {
 /// is 0 when the health banner is hidden, otherwise the banner row height
 /// + bottom gap (so the buttons sit *below* the banner).
 fn top_buttons_layout(
+    m: &Metrics,
     tmux_available: bool,
     width: u16,
     banner_offset: i16,
 ) -> (Rectangle, Option<Rectangle>) {
-    let y: i16 = 4 + banner_offset;
-    let total_w = (width as i16 - ITEM_MARGIN * 2).max(20);
-    let h = HEADER_H;
+    let y: i16 = m.px(4) + banner_offset;
+    let total_w = (width as i16 - m.item_margin * 2).max(20);
+    let h = m.header_h;
     if !tmux_available {
         let left = Rectangle {
-            x: ITEM_MARGIN,
+            x: m.item_margin,
             y,
             width: total_w as u16,
             height: h,
         };
         return (left, None);
     }
-    let half = (total_w - TOP_BUTTON_GAP) / 2;
+    let half = (total_w - m.top_button_gap) / 2;
     let left = Rectangle {
-        x: ITEM_MARGIN,
+        x: m.item_margin,
         y,
         width: half as u16,
         height: h,
     };
     // Right button absorbs the remainder so the rounding error from `/2` lands
     // in the right rect rather than leaving a 1px sliver.
-    let right_w = total_w - half - TOP_BUTTON_GAP;
+    let right_w = total_w - half - m.top_button_gap;
     let right = Rectangle {
-        x: ITEM_MARGIN + half + TOP_BUTTON_GAP,
+        x: m.item_margin + half + m.top_button_gap,
         y,
         width: right_w as u16,
         height: h,
@@ -4234,8 +4548,8 @@ fn ensure_tmux_system_group(app: &mut App) {
 /// True if `local_x` (relative to the session row's left edge) lands inside
 /// the close-button band on the right edge. Pure — keyed only on geometry
 /// so it can be unit-tested without a renderer.
-fn hit_test_session_close_button(local_x: i16, row_w: i16) -> bool {
-    let band_left = row_w - SESSION_CLOSE_BAND_WIDTH;
+fn hit_test_session_close_button(m: &Metrics, local_x: i16, row_w: i16) -> bool {
+    let band_left = row_w - m.session_close_band_width;
     local_x >= band_left && local_x < row_w
 }
 
@@ -4243,12 +4557,13 @@ fn hit_test_session_close_button(local_x: i16, row_w: i16) -> bool {
 /// kill-confirm popup when the click landed in the close band; `None` means
 /// "fall through to the normal session-row action" (attach).
 fn dispatch_session_click(
+    m: &Metrics,
     name: &str,
     group_id: Option<u32>,
     local_x: i16,
     row_w: i16,
 ) -> Option<ConfirmRequest> {
-    if group_id.is_some() && hit_test_session_close_button(local_x, row_w) {
+    if group_id.is_some() && hit_test_session_close_button(m, local_x, row_w) {
         return Some(ConfirmRequest {
             message: format!("Kill tmux session '{}'?", name),
             action: ConfirmAction::KillSession(name.to_string()),
@@ -5950,6 +6265,9 @@ impl Renderer {
         conn: &impl Connection,
         screen: &Screen,
         window: Window,
+        font: Font,
+        width: u16,
+        height: u16,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let colormap = screen.default_colormap;
         let depth = screen.root_depth;
@@ -5979,19 +6297,7 @@ impl Renderer {
             group_color_pixels.push(alloc_color(conn, colormap, c)?);
         }
 
-        // Try scalable Nimbus Mono L, fall back to fixed 13px
-        let font = conn.generate_id()?;
-        let opened = conn.open_font(
-            font,
-            b"-urw-nimbus mono l-regular-r-normal--13-*-*-*-*-*-iso8859-1",
-        );
-        if opened.is_err() {
-            conn.open_font(
-                font,
-                b"-misc-fixed-medium-r-normal--13-120-75-75-c-70-iso8859-1",
-            )?;
-        }
-
+        // `font` was opened by `open_ui_font` at the UI scale's pixel size.
         let gc = conn.generate_id()?;
         let gc_aux = CreateGCAux::new()
             .foreground(text_pixel)
@@ -6001,7 +6307,7 @@ impl Renderer {
         conn.create_gc(gc, window, &gc_aux)?;
 
         let pixmap = conn.generate_id()?;
-        conn.create_pixmap(depth, pixmap, window, WIN_W, WIN_H)?;
+        conn.create_pixmap(depth, pixmap, window, width, height)?;
 
         Ok(Self {
             window,
@@ -6049,6 +6355,7 @@ impl Renderer {
         conn: &impl Connection,
         app: &App,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let m = app.metrics;
         let pix = self.pixmap;
 
         // Clear background. Reset GC's `background` attribute too — image_text8
@@ -6098,7 +6405,7 @@ impl Renderer {
                         let ix = app.item_x();
                         let iw = app.item_w();
                         let (x, w) = if group_id.is_some() {
-                            (ix + GROUP_INDENT, iw - GROUP_INDENT as u16)
+                            (ix + m.group_indent, iw - m.group_indent as u16)
                         } else {
                             (ix, iw)
                         };
@@ -6111,7 +6418,7 @@ impl Renderer {
                             marker_glyph_for_origin(origin)
                         });
                         self.draw_item(
-                            conn, pix, x, y, w, ITEM_H as u16, item,
+                            conn, pix, &m, x, y, w, m.item_h as u16, item,
                             false, hovered, is_active, drop_hi,
                             attach_glyph.as_deref(),
                         )?;
@@ -6121,7 +6428,7 @@ impl Renderer {
                     let ix = app.item_x();
                     let iw = app.item_w();
                     let (x, w) = if group_id.is_some() {
-                        (ix + GROUP_INDENT, iw - GROUP_INDENT as u16)
+                        (ix + m.group_indent, iw - m.group_indent as u16)
                     } else {
                         (ix, iw)
                     };
@@ -6134,10 +6441,11 @@ impl Renderer {
                     self.draw_session_row(
                         conn,
                         pix,
+                        &m,
                         x,
                         y,
                         w,
-                        ITEM_H as u16,
+                        m.item_h as u16,
                         &display_label,
                         hovered,
                     )?;
@@ -6205,14 +6513,14 @@ impl Renderer {
                             x: app.item_x(),
                             y: indicator_y,
                             width: app.item_w(),
-                            height: 2,
+                            height: m.px(2) as u16,
                         }],
                     )?;
                 }
 
                 // Ghost at cursor
                 if drag.source_row < app.display_rows.len() {
-                    let ghost_y = drag.current_y - (ITEM_H as i16 / 2);
+                    let ghost_y = drag.current_y - (m.item_h as i16 / 2);
                     match &app.display_rows[drag.source_row] {
                         DisplayRow::GroupHeader { group_id } => {
                             self.draw_ghost_header(conn, pix, app, *group_id, ghost_y)?;
@@ -6222,7 +6530,7 @@ impl Renderer {
                                 let ix = app.item_x();
                                 let iw = app.item_w();
                                 let (x, w) = if group_id.is_some() {
-                                    (ix + GROUP_INDENT, iw - GROUP_INDENT as u16)
+                                    (ix + m.group_indent, iw - m.group_indent as u16)
                                 } else {
                                     (ix, iw)
                                 };
@@ -6235,7 +6543,7 @@ impl Renderer {
                                     marker_glyph_for_origin(origin)
                                 });
                                 self.draw_item(
-                                    conn, pix, x, ghost_y, w, ITEM_H as u16, item,
+                                    conn, pix, &m, x, ghost_y, w, m.item_h as u16, item,
                                     true, false, false, false,
                                     attach_glyph.as_deref(),
                                 )?;
@@ -6245,7 +6553,7 @@ impl Renderer {
                             let ix = app.item_x();
                             let iw = app.item_w();
                             let (x, w) = if group_id.is_some() {
-                                (ix + GROUP_INDENT, iw - GROUP_INDENT as u16)
+                                (ix + m.group_indent, iw - m.group_indent as u16)
                             } else {
                                 (ix, iw)
                             };
@@ -6259,10 +6567,11 @@ impl Renderer {
                             self.draw_session_row(
                                 conn,
                                 pix,
+                                &m,
                                 x,
                                 ghost_y,
                                 w,
-                                ITEM_H as u16,
+                                m.item_h as u16,
                                 &display_label,
                                 false,
                             )?;
@@ -6301,9 +6610,9 @@ impl Renderer {
                 pix,
                 self.gc,
                 &[Rectangle {
-                    x: app.width as i16 - SCROLLBAR_W as i16 - 2,
+                    x: app.width as i16 - m.px(BASE_SCROLLBAR_W) - m.px(2),
                     y: thumb_y,
-                    width: SCROLLBAR_W,
+                    width: m.px(BASE_SCROLLBAR_W) as u16,
                     height: thumb_h,
                 }],
             )?;
@@ -6323,6 +6632,7 @@ impl Renderer {
         drawable: Drawable,
         app: &App,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let m = app.metrics;
         if !app.banner_visible() {
             return Ok(());
         }
@@ -6343,7 +6653,7 @@ impl Renderer {
             x: 0,
             y: 0,
             width: app.width,
-            height: HEALTH_BANNER_H,
+            height: m.health_banner_h,
         };
         conn.change_gc(self.gc, &ChangeGCAux::new().foreground(bg_pixel))?;
         conn.poly_fill_rectangle(drawable, self.gc, &[rect])?;
@@ -6354,12 +6664,12 @@ impl Renderer {
             self.gc,
             &ChangeGCAux::new().foreground(fg_pixel).background(bg_pixel),
         )?;
-        let max_chars = ((app.width as i16 - 12) / CHAR_WIDTH).max(0) as usize;
+        let max_chars = ((app.width as i16 - m.px(12)) / m.char_width).max(0) as usize;
         let display: String = label.chars().take(max_chars).collect();
         if !display.is_empty() {
             // Centre the label vertically inside the banner band.
-            let text_y = (HEALTH_BANNER_H as i16 / 2) + 4;
-            conn.image_text8(drawable, self.gc, 6, text_y, display.as_bytes())?;
+            let text_y = (m.health_banner_h as i16 / 2) + m.text_dy;
+            conn.image_text8(drawable, self.gc, m.px(6), text_y, display.as_bytes())?;
         }
         // Restore default bg so downstream draws aren't tinted.
         conn.change_gc(
@@ -6375,11 +6685,13 @@ impl Renderer {
         drawable: Drawable,
         app: &App,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let m = app.metrics;
         let (left, right_opt) =
-            top_buttons_layout(app.tmux_available, app.width, app.banner_height());
+            top_buttons_layout(&m, app.tmux_available, app.width, app.banner_height());
         self.draw_top_button(
             conn,
             drawable,
+            &m,
             &left,
             "+ New terminal",
             app.top_button_hover == Some(TopButton::NewTerminal),
@@ -6388,6 +6700,7 @@ impl Renderer {
             self.draw_top_button(
                 conn,
                 drawable,
+                &m,
                 &right,
                 "+ New tmux",
                 app.top_button_hover == Some(TopButton::NewTmux),
@@ -6400,6 +6713,7 @@ impl Renderer {
         &self,
         conn: &impl Connection,
         drawable: Drawable,
+        m: &Metrics,
         rect: &Rectangle,
         label: &str,
         hovered: bool,
@@ -6412,9 +6726,9 @@ impl Renderer {
         conn.change_gc(self.gc, &ChangeGCAux::new().foreground(bg))?;
         conn.poly_fill_rectangle(drawable, self.gc, &[*rect])?;
 
-        let label_width = label.len() as i16 * CHAR_WIDTH;
+        let label_width = label.len() as i16 * m.char_width;
         let text_x = rect.x + (rect.width as i16 - label_width) / 2;
-        let text_y = rect.y + (rect.height as i16 / 2) + 4;
+        let text_y = rect.y + (rect.height as i16 / 2) + m.text_dy;
         conn.change_gc(self.gc, &ChangeGCAux::new().foreground(self.text_pixel))?;
         conn.image_text8(drawable, self.gc, text_x, text_y, label.as_bytes())?;
         Ok(())
@@ -6424,6 +6738,7 @@ impl Renderer {
         &self,
         conn: &impl Connection,
         drawable: Drawable,
+        m: &Metrics,
         x: i16,
         y: i16,
         w: u16,
@@ -6476,21 +6791,25 @@ impl Renderer {
                 y,
                 // Wider stripe for the active row: the color alone can match
                 // the row's own accent (both can be 0x61afef).
-                width: if is_active { 6 } else { 3 },
+                width: m.px(if is_active { 6 } else { 3 }) as u16,
                 height: h,
             }],
         )?;
 
         // Reserve right-side space for the session marker if present,
         // so the label truncates cleanly instead of overlapping the glyph.
-        // 22 px = 2 chars × 8 px + 6 px right-edge padding.
-        let marker_reserve: i16 = if attach_glyph.is_some() { 22 } else { 0 };
+        // 2 glyph widths + 6 px right-edge padding (22 px at scale 1.0).
+        let marker_reserve: i16 = if attach_glyph.is_some() {
+            2 * m.char_width + m.px(6)
+        } else {
+            0
+        };
 
         // Label
         conn.change_gc(self.gc, &ChangeGCAux::new().foreground(self.text_pixel))?;
-        let text_x = x + 8;
-        let text_y = y + (h as i16 / 2) + 4;
-        let max_chars = ((w as i16 - 12 - marker_reserve) / CHAR_WIDTH).max(0) as usize;
+        let text_x = x + m.px(8);
+        let text_y = y + (h as i16 / 2) + m.text_dy;
+        let max_chars = ((w as i16 - m.px(12) - marker_reserve) / m.char_width).max(0) as usize;
         let full_label = item.display_label();
         let display: String = full_label.chars().take(max_chars).collect();
         if !display.is_empty() {
@@ -6504,8 +6823,8 @@ impl Renderer {
         if let Some(glyph) = attach_glyph {
             if !glyph.is_empty() {
                 let glyph_bytes = glyph.as_bytes();
-                let glyph_width = glyph_bytes.len() as i16 * CHAR_WIDTH;
-                let glyph_x = x + w as i16 - glyph_width - 6;
+                let glyph_width = glyph_bytes.len() as i16 * m.char_width;
+                let glyph_x = x + w as i16 - glyph_width - m.px(6);
                 conn.change_gc(
                     self.gc,
                     &ChangeGCAux::new().foreground(self.session_marker_pixel),
@@ -6521,6 +6840,7 @@ impl Renderer {
         &self,
         conn: &impl Connection,
         drawable: Drawable,
+        m: &Metrics,
         x: i16,
         y: i16,
         w: u16,
@@ -6550,16 +6870,16 @@ impl Renderer {
         conn.poly_fill_rectangle(
             drawable,
             self.gc,
-            &[Rectangle { x, y, width: 3, height: h }],
+            &[Rectangle { x, y, width: m.px(3) as u16, height: h }],
         )?;
 
         // Reserve right-edge space for the [x] glyph so long session names
         // truncate cleanly. Layout (right → left): [x glyph][gap]<text>.
-        let marker_reserve: i16 = SESSION_CLOSE_BAND_WIDTH;
+        let marker_reserve: i16 = m.session_close_band_width;
         conn.change_gc(self.gc, &ChangeGCAux::new().foreground(self.text_pixel))?;
-        let text_x = x + 8;
-        let text_y = y + (h as i16 / 2) + 4;
-        let max_chars = ((w as i16 - 12 - marker_reserve) / CHAR_WIDTH).max(0) as usize;
+        let text_x = x + m.px(8);
+        let text_y = y + (h as i16 / 2) + m.text_dy;
+        let max_chars = ((w as i16 - m.px(12) - marker_reserve) / m.char_width).max(0) as usize;
         let display: String = name.chars().take(max_chars).collect();
         if !display.is_empty() {
             conn.image_text8(drawable, self.gc, text_x, text_y, display.as_bytes())?;
@@ -6568,7 +6888,7 @@ impl Renderer {
         // [x] close glyph at the right edge. Hit-test
         // (hit_test_session_close_button) keys on `local_x` only, so
         // positioning here must agree with the close band's right edge.
-        let x_glyph_x = x + w as i16 - SESSION_CLOSE_BAND_WIDTH;
+        let x_glyph_x = x + w as i16 - m.session_close_band_width;
         conn.change_gc(self.gc, &ChangeGCAux::new().foreground(self.text_dim_pixel))?;
         conn.image_text8(drawable, self.gc, x_glyph_x, text_y, b"x")?;
 
@@ -6584,6 +6904,7 @@ impl Renderer {
         y: i16,
         hovered: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let m = app.metrics;
         let group = match app.groups.iter().find(|g| g.id == group_id) {
             Some(g) => g,
             None => return Ok(()),
@@ -6606,7 +6927,7 @@ impl Renderer {
                 x: ix,
                 y,
                 width: iw,
-                height: ITEM_H as u16,
+                height: m.item_h as u16,
             }],
         )?;
 
@@ -6638,8 +6959,8 @@ impl Renderer {
             &[Rectangle {
                 x: ix,
                 y,
-                width: 3,
-                height: ITEM_H as u16,
+                width: m.px(3) as u16,
+                height: m.item_h as u16,
             }],
         )?;
 
@@ -6648,16 +6969,16 @@ impl Renderer {
         let name_text = format!("{} {}", arrow, group.name);
 
         conn.change_gc(self.gc, &ChangeGCAux::new().foreground(self.text_pixel))?;
-        let text_x = ix + 8;
-        let text_y = y + (ITEM_H as i16 / 2) + 4;
-        let max_chars = ((iw as i16 - 12) / CHAR_WIDTH).max(0) as usize;
+        let text_x = ix + m.px(8);
+        let text_y = y + (m.item_h as i16 / 2) + m.text_dy;
+        let max_chars = ((iw as i16 - m.px(12)) / m.char_width).max(0) as usize;
         let display: String = name_text.chars().take(max_chars).collect();
         conn.image_text8(drawable, self.gc, text_x, text_y, display.as_bytes())?;
 
         // Member count (dimmed) when collapsed
         if group.collapsed {
             let count_text = format!("({})", group.display_count());
-            let name_width = (display.len() as i16 + 1) * CHAR_WIDTH;
+            let name_width = (display.len() as i16 + 1) * m.char_width;
             conn.change_gc(
                 self.gc,
                 &ChangeGCAux::new().foreground(self.text_dim_pixel),
@@ -6682,6 +7003,7 @@ impl Renderer {
         group_id: u32,
         y: i16,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let m = app.metrics;
         let ix = app.item_x();
         let iw = app.item_w();
         conn.change_gc(self.gc, &ChangeGCAux::new().foreground(self.ghost_pixel))?;
@@ -6692,7 +7014,7 @@ impl Renderer {
                 x: ix,
                 y,
                 width: iw,
-                height: ITEM_H as u16,
+                height: m.item_h as u16,
             }],
         )?;
         if let Some(group) = app.groups.iter().find(|g| g.id == group_id) {
@@ -6701,8 +7023,8 @@ impl Renderer {
             conn.image_text8(
                 drawable,
                 self.gc,
-                ix + 8,
-                y + (ITEM_H as i16 / 2) + 4,
+                ix + m.px(8),
+                y + (m.item_h as i16 / 2) + m.text_dy,
                 text.as_bytes(),
             )?;
         }
@@ -6717,6 +7039,7 @@ impl Renderer {
         rs: &RenameState,
         y: i16,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let m = app.metrics;
         let ix = app.item_x();
         let iw = app.item_w();
 
@@ -6729,7 +7052,7 @@ impl Renderer {
                 x: ix,
                 y,
                 width: iw,
-                height: ITEM_H as u16,
+                height: m.item_h as u16,
             }],
         )?;
 
@@ -6739,13 +7062,13 @@ impl Renderer {
             &ChangeGCAux::new().foreground(self.indicator_pixel),
         )?;
         conn.poly_fill_rectangle(drawable, self.gc, &[Rectangle { x: ix, y, width: iw, height: 1 }])?;
-        conn.poly_fill_rectangle(drawable, self.gc, &[Rectangle { x: ix, y: y + ITEM_H as i16 - 1, width: iw, height: 1 }])?;
-        conn.poly_fill_rectangle(drawable, self.gc, &[Rectangle { x: ix, y, width: 1, height: ITEM_H as u16 }])?;
-        conn.poly_fill_rectangle(drawable, self.gc, &[Rectangle { x: ix + iw as i16 - 1, y, width: 1, height: ITEM_H as u16 }])?;
+        conn.poly_fill_rectangle(drawable, self.gc, &[Rectangle { x: ix, y: y + m.item_h as i16 - 1, width: iw, height: 1 }])?;
+        conn.poly_fill_rectangle(drawable, self.gc, &[Rectangle { x: ix, y, width: 1, height: m.item_h as u16 }])?;
+        conn.poly_fill_rectangle(drawable, self.gc, &[Rectangle { x: ix + iw as i16 - 1, y, width: 1, height: m.item_h as u16 }])?;
 
-        let text_x = ix + 8;
-        let text_y = y + (ITEM_H as i16 / 2) + 4;
-        let max_chars = ((iw as i16 - 16) / CHAR_WIDTH).max(0) as usize;
+        let text_x = ix + m.px(8);
+        let text_y = y + (m.item_h as i16 / 2) + m.text_dy;
+        let max_chars = ((iw as i16 - m.px(16)) / m.char_width).max(0) as usize;
         let display_chars: Vec<char> = rs.text.chars().take(max_chars).collect();
 
         // Map byte selection to visible char range (if any).
@@ -6765,8 +7088,8 @@ impl Renderer {
         // cells; we then re-draw the selected cells with the selection
         // background to recover the highlight).
         if sel_hi_chars > sel_lo_chars {
-            let sel_x = text_x + (sel_lo_chars as i16) * CHAR_WIDTH;
-            let sel_w = ((sel_hi_chars - sel_lo_chars) as i16 * CHAR_WIDTH) as u16;
+            let sel_x = text_x + (sel_lo_chars as i16) * m.char_width;
+            let sel_w = ((sel_hi_chars - sel_lo_chars) as i16 * m.char_width) as u16;
             conn.change_gc(
                 self.gc,
                 &ChangeGCAux::new().foreground(self.selection_bg_pixel),
@@ -6776,9 +7099,9 @@ impl Renderer {
                 self.gc,
                 &[Rectangle {
                     x: sel_x,
-                    y: y + 4,
+                    y: y + m.px(4),
                     width: sel_w,
-                    height: ITEM_H as u16 - 8,
+                    height: (m.item_h as i16 - 2 * m.px(4)) as u16,
                 }],
             )?;
         }
@@ -6793,7 +7116,7 @@ impl Renderer {
                 self.gc,
                 &ChangeGCAux::new().foreground(self.text_pixel).background(bg),
             )?;
-            let seg_x = text_x + (start as i16) * CHAR_WIDTH;
+            let seg_x = text_x + (start as i16) * m.char_width;
             conn.image_text8(drawable, self.gc, seg_x, text_y, segment.as_bytes())?;
             Ok(())
         };
@@ -6808,15 +7131,15 @@ impl Renderer {
         // Cursor bar
         conn.change_gc(self.gc, &ChangeGCAux::new().foreground(self.text_pixel))?;
         let cursor_chars = rs.text[..rs.cursor].chars().count().min(max_chars);
-        let cursor_x = text_x + (cursor_chars as i16) * CHAR_WIDTH;
+        let cursor_x = text_x + (cursor_chars as i16) * m.char_width;
         conn.poly_fill_rectangle(
             drawable,
             self.gc,
             &[Rectangle {
                 x: cursor_x,
-                y: y + 4,
+                y: y + m.px(4),
                 width: 1,
-                height: ITEM_H as u16 - 8,
+                height: (m.item_h as i16 - 2 * m.px(4)) as u16,
             }],
         )?;
 
@@ -6950,6 +7273,7 @@ fn open_context_menu(
     root_x: i16,
     root_y: i16,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let m = app.metrics;
     if app.context_menu.is_some() {
         close_context_menu(conn, app)?;
     }
@@ -6959,8 +7283,8 @@ fn open_context_menu(
         return Ok(());
     }
 
-    let height = (entries.len() as u16) * MENU_ITEM_H + (MENU_PADDING as u16 * 2);
-    let width = MENU_MIN_W;
+    let height = (entries.len() as u16) * m.menu_item_h + (m.menu_padding as u16 * 2);
+    let width = m.menu_min_w;
 
     let x = root_x.min((screen.width_in_pixels as i16) - width as i16);
     let y = root_y.min((screen.height_in_pixels as i16) - height as i16);
@@ -7038,6 +7362,7 @@ fn draw_context_menu(
     renderer: &Renderer,
     app: &App,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let m = app.metrics;
     let menu = match app.context_menu.as_ref() {
         Some(m) => m,
         None => return Ok(()),
@@ -7060,7 +7385,7 @@ fn draw_context_menu(
 
     // Draw entries
     for (i, entry) in menu.entries.iter().enumerate() {
-        let entry_y = MENU_PADDING + (i as i16) * MENU_ITEM_H as i16;
+        let entry_y = m.menu_padding + (i as i16) * m.menu_item_h as i16;
 
         if Some(i) == menu.hover_index {
             conn.change_gc(gc, &ChangeGCAux::new().foreground(renderer.menu_hover_pixel))?;
@@ -7068,17 +7393,17 @@ fn draw_context_menu(
                 pix,
                 gc,
                 &[Rectangle {
-                    x: 2,
+                    x: m.px(2),
                     y: entry_y,
-                    width: menu.width - 4,
-                    height: MENU_ITEM_H,
+                    width: menu.width - 2 * m.px(2) as u16,
+                    height: m.menu_item_h,
                 }],
             )?;
         }
 
         conn.change_gc(gc, &ChangeGCAux::new().foreground(renderer.text_pixel))?;
-        let text_y = entry_y + (MENU_ITEM_H as i16 / 2) + 4;
-        conn.image_text8(pix, gc, 8, text_y, entry.label.as_bytes())?;
+        let text_y = entry_y + (m.menu_item_h as i16 / 2) + m.text_dy;
+        conn.image_text8(pix, gc, m.px(8), text_y, entry.label.as_bytes())?;
     }
 
     conn.copy_area(pix, menu.window, gc, 0, 0, 0, 0, menu.width, menu.height)?;
@@ -7271,27 +7596,27 @@ fn execute_confirm_action(app: &mut App, action: ConfirmAction) {
     }
 }
 
-fn confirm_popup_layout(message: &str) -> (u16, u16, Rectangle, Rectangle) {
+fn confirm_popup_layout(m: &Metrics, message: &str) -> (u16, u16, Rectangle, Rectangle) {
     // Width is the larger of the message + padding and the constant min so
     // longer session names don't get truncated awkwardly.
-    let msg_w = message.len() as i16 * CHAR_WIDTH + CONFIRM_PADDING * 2;
-    let width = (msg_w as u16).max(CONFIRM_MIN_W);
+    let msg_w = message.len() as i16 * m.char_width + m.confirm_padding * 2;
+    let width = (msg_w as u16).max(m.confirm_min_w);
     // Single message line + button row.
-    let height = (CONFIRM_PADDING as u16) * 3 + ITEM_H + CONFIRM_BUTTON_H;
-    let buttons_y = CONFIRM_PADDING * 2 + ITEM_H as i16;
-    let total_buttons_w = (CONFIRM_BUTTON_W * 2) as i16 + CONFIRM_PADDING;
+    let height = (m.confirm_padding as u16) * 3 + m.item_h + m.confirm_button_h;
+    let buttons_y = m.confirm_padding * 2 + m.item_h as i16;
+    let total_buttons_w = (m.confirm_button_w * 2) as i16 + m.confirm_padding;
     let buttons_start_x = (width as i16 - total_buttons_w) / 2;
     let yes_rect = Rectangle {
         x: buttons_start_x,
         y: buttons_y,
-        width: CONFIRM_BUTTON_W,
-        height: CONFIRM_BUTTON_H,
+        width: m.confirm_button_w,
+        height: m.confirm_button_h,
     };
     let no_rect = Rectangle {
-        x: buttons_start_x + CONFIRM_BUTTON_W as i16 + CONFIRM_PADDING,
+        x: buttons_start_x + m.confirm_button_w as i16 + m.confirm_padding,
         y: buttons_y,
-        width: CONFIRM_BUTTON_W,
-        height: CONFIRM_BUTTON_H,
+        width: m.confirm_button_w,
+        height: m.confirm_button_h,
     };
     (width, height, yes_rect, no_rect)
 }
@@ -7310,11 +7635,12 @@ fn open_confirm_popup(
     root_x: i16,
     root_y: i16,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let m = app.metrics;
     if app.confirm.is_some() {
         close_confirm_popup(conn, app)?;
     }
 
-    let (width, height, yes_rect, no_rect) = confirm_popup_layout(&message);
+    let (width, height, yes_rect, no_rect) = confirm_popup_layout(&m, &message);
 
     let x = root_x.min((screen.width_in_pixels as i16) - width as i16).max(0);
     let y = root_y.min((screen.height_in_pixels as i16) - height as i16).max(0);
@@ -7399,6 +7725,7 @@ fn draw_confirm_popup(
     renderer: &Renderer,
     app: &App,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let m = app.metrics;
     let popup = match app.confirm.as_ref() {
         Some(p) => p,
         None => return Ok(()),
@@ -7420,11 +7747,11 @@ fn draw_confirm_popup(
     )?;
 
     // Message text — centred horizontally on the upper line.
-    let max_chars = ((popup.width as i16 - CONFIRM_PADDING * 2) / CHAR_WIDTH).max(0) as usize;
+    let max_chars = ((popup.width as i16 - m.confirm_padding * 2) / m.char_width).max(0) as usize;
     let display: String = popup.message.chars().take(max_chars).collect();
-    let text_width = display.len() as i16 * CHAR_WIDTH;
+    let text_width = display.len() as i16 * m.char_width;
     let text_x = (popup.width as i16 - text_width) / 2;
-    let text_y = CONFIRM_PADDING + ITEM_H as i16 / 2 + 4;
+    let text_y = m.confirm_padding + m.item_h as i16 / 2 + m.text_dy;
     conn.change_gc(gc, &ChangeGCAux::new().foreground(renderer.text_pixel))?;
     if !display.is_empty() {
         conn.image_text8(pix, gc, text_x, text_y, display.as_bytes())?;
@@ -7451,9 +7778,9 @@ fn draw_confirm_popup(
             height: rect.height.saturating_sub(1),
         }])?;
 
-        let lbl_w = label.len() as i16 * CHAR_WIDTH;
+        let lbl_w = label.len() as i16 * m.char_width;
         let lx = rect.x + (rect.width as i16 - lbl_w) / 2;
-        let ly = rect.y + (rect.height as i16 / 2) + 4;
+        let ly = rect.y + (rect.height as i16 / 2) + m.text_dy;
         conn.change_gc(gc, &ChangeGCAux::new().foreground(renderer.text_pixel))?;
         conn.image_text8(pix, gc, lx, ly, label.as_bytes())?;
     }
@@ -7464,17 +7791,6 @@ fn draw_confirm_popup(
 }
 
 // ── Cluster 6: health popup (override-redirect, pointer-grabbed) ──
-
-const HEALTH_POPUP_W: u16 = 380;
-const HEALTH_POPUP_PADDING: i16 = 12;
-const HEALTH_POPUP_LINE_H: i16 = 18;
-const HEALTH_POPUP_FIX_BUTTON_H: u16 = 24;
-const HEALTH_POPUP_FIX_BUTTON_W: u16 = 130;
-const HEALTH_POPUP_DISMISS_BUTTON_H: u16 = 26;
-const HEALTH_POPUP_GAP: i16 = 8;
-/// Rough cap on chars per body line. CHAR_WIDTH = 8 means we get
-/// ~44 chars for HEALTH_POPUP_W=380 minus 2*padding (24px).
-const HEALTH_POPUP_BODY_COLS: usize = 44;
 
 /// Greedy word-wrap; never splits mid-word. Returns one entry per
 /// rendered line. `\n` in the input forces a hard break. Pure.
@@ -7506,6 +7822,7 @@ fn wrap_text(text: &str, cols: usize) -> Vec<String> {
 /// command line Y, dismiss rect, dismiss-until-restart rect. Pure.
 #[allow(clippy::type_complexity)]
 fn health_popup_layout(
+    m: &Metrics,
     diag: &HealthDiagnosis,
     expanded: &HashSet<usize>,
 ) -> (
@@ -7517,63 +7834,63 @@ fn health_popup_layout(
     Rectangle,
     Rectangle,
 ) {
-    let w = HEALTH_POPUP_W;
-    let mut y: i16 = HEALTH_POPUP_PADDING;
+    let w = m.health_popup_w;
+    let mut y: i16 = m.health_popup_padding;
     // Body lines.
-    let body_lines = wrap_text(&diag.body, HEALTH_POPUP_BODY_COLS);
-    y += body_lines.len() as i16 * HEALTH_POPUP_LINE_H;
-    y += HEALTH_POPUP_GAP;
+    let body_lines = wrap_text(&diag.body, m.health_popup_body_cols());
+    y += body_lines.len() as i16 * m.health_popup_line_h;
+    y += m.health_popup_gap;
 
     let mut show_rects = Vec::with_capacity(diag.fixes.len());
     let mut run_rects = Vec::with_capacity(diag.fixes.len());
     let mut command_y = Vec::with_capacity(diag.fixes.len());
     for (i, fix) in diag.fixes.iter().enumerate() {
         // Title line.
-        y += HEALTH_POPUP_LINE_H;
+        y += m.health_popup_line_h;
         // Button row.
-        let bx = HEALTH_POPUP_PADDING;
+        let bx = m.health_popup_padding;
         let by = y;
         let show = Rectangle {
             x: bx,
             y: by,
-            width: HEALTH_POPUP_FIX_BUTTON_W,
-            height: HEALTH_POPUP_FIX_BUTTON_H,
+            width: m.health_popup_fix_button_w,
+            height: m.health_popup_fix_button_h,
         };
         let run = Rectangle {
-            x: bx + HEALTH_POPUP_FIX_BUTTON_W as i16 + HEALTH_POPUP_GAP,
+            x: bx + m.health_popup_fix_button_w as i16 + m.health_popup_gap,
             y: by,
-            width: HEALTH_POPUP_FIX_BUTTON_W.min(80),
-            height: HEALTH_POPUP_FIX_BUTTON_H,
+            width: m.health_popup_fix_button_w.min(m.px(80) as u16),
+            height: m.health_popup_fix_button_h,
         };
         show_rects.push(show);
         run_rects.push(run);
-        y += HEALTH_POPUP_FIX_BUTTON_H as i16 + 4;
+        y += m.health_popup_fix_button_h as i16 + m.px(4);
         // Expanded command line (if any).
         let mut this_command_y = -1;
         if expanded.contains(&i) {
             let wrapped =
-                wrap_text(&fix.command_display, HEALTH_POPUP_BODY_COLS);
+                wrap_text(&fix.command_display, m.health_popup_body_cols());
             this_command_y = y;
-            y += wrapped.len() as i16 * HEALTH_POPUP_LINE_H;
+            y += wrapped.len() as i16 * m.health_popup_line_h;
         }
         command_y.push(this_command_y);
-        y += HEALTH_POPUP_GAP;
+        y += m.health_popup_gap;
     }
     // Dismiss row.
     let dy = y;
     let dismiss = Rectangle {
-        x: HEALTH_POPUP_PADDING,
+        x: m.health_popup_padding,
         y: dy,
-        width: 90,
-        height: HEALTH_POPUP_DISMISS_BUTTON_H,
+        width: m.px(90) as u16,
+        height: m.health_popup_dismiss_button_h,
     };
     let dismiss_ur = Rectangle {
-        x: dismiss.x + dismiss.width as i16 + HEALTH_POPUP_GAP,
+        x: dismiss.x + dismiss.width as i16 + m.health_popup_gap,
         y: dy,
-        width: 180,
-        height: HEALTH_POPUP_DISMISS_BUTTON_H,
+        width: m.px(180) as u16,
+        height: m.health_popup_dismiss_button_h,
     };
-    y += HEALTH_POPUP_DISMISS_BUTTON_H as i16 + HEALTH_POPUP_PADDING;
+    y += m.health_popup_dismiss_button_h as i16 + m.health_popup_padding;
     let h = y as u16;
     (
         w,
@@ -7595,12 +7912,13 @@ fn open_health_popup(
     root_x: i16,
     root_y: i16,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let m = app.metrics;
     if app.health_popup.is_some() {
         close_health_popup(conn, app)?;
     }
     let expanded: HashSet<usize> = HashSet::new();
     let (width, height, show, run, cmd_y, dismiss, dismiss_ur) =
-        health_popup_layout(&diagnosis, &expanded);
+        health_popup_layout(&m, &diagnosis, &expanded);
     let x = root_x
         .min((screen.width_in_pixels as i16) - width as i16)
         .max(0);
@@ -7687,12 +8005,13 @@ fn relayout_health_popup(
     conn: &impl Connection,
     app: &mut App,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let m = app.metrics;
     let popup = match app.health_popup.as_mut() {
         Some(p) => p,
         None => return Ok(()),
     };
     let (w, h, show, run, cmd_y, dismiss, dismiss_ur) =
-        health_popup_layout(&popup.diagnosis, &popup.expanded);
+        health_popup_layout(&m, &popup.diagnosis, &popup.expanded);
     popup.fix_show_rects = show;
     popup.fix_run_rects = run;
     popup.fix_command_y = cmd_y;
@@ -7728,6 +8047,7 @@ fn draw_health_popup(
     renderer: &Renderer,
     app: &App,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let m = app.metrics;
     let popup = match app.health_popup.as_ref() {
         Some(p) => p,
         None => return Ok(()),
@@ -7753,35 +8073,35 @@ fn draw_health_popup(
     )?;
 
     // Body text.
-    let body_lines = wrap_text(&popup.diagnosis.body, HEALTH_POPUP_BODY_COLS);
+    let body_lines = wrap_text(&popup.diagnosis.body, m.health_popup_body_cols());
     conn.change_gc(gc, &ChangeGCAux::new().foreground(renderer.text_pixel))?;
-    let mut y = HEALTH_POPUP_PADDING + HEALTH_POPUP_LINE_H - 4;
+    let mut y = m.health_popup_padding + m.health_popup_line_h - m.px(4);
     for line in &body_lines {
         if !line.is_empty() {
             conn.image_text8(
                 pix,
                 gc,
-                HEALTH_POPUP_PADDING,
+                m.health_popup_padding,
                 y,
                 line.as_bytes(),
             )?;
         }
-        y += HEALTH_POPUP_LINE_H;
+        y += m.health_popup_line_h;
     }
 
     // Fixes.
     for (i, fix) in popup.diagnosis.fixes.iter().enumerate() {
         // Title.
-        let title_y = popup.fix_show_rects[i].y - 4;
+        let title_y = popup.fix_show_rects[i].y - m.px(4);
         conn.change_gc(gc, &ChangeGCAux::new().foreground(renderer.text_pixel))?;
         let title = format!("Fix {}: {}", i + 1, fix.title);
         let max_chars =
-            ((popup.width as i16 - HEALTH_POPUP_PADDING * 2) / CHAR_WIDTH).max(0) as usize;
+            ((popup.width as i16 - m.health_popup_padding * 2) / m.char_width).max(0) as usize;
         let title_display: String = title.chars().take(max_chars).collect();
         conn.image_text8(
             pix,
             gc,
-            HEALTH_POPUP_PADDING,
+            m.health_popup_padding,
             title_y,
             title_display.as_bytes(),
         )?;
@@ -7792,6 +8112,7 @@ fn draw_health_popup(
             "[ Show command ]"
         };
         draw_health_popup_button(
+            &m,
             conn,
             renderer,
             pix,
@@ -7801,6 +8122,7 @@ fn draw_health_popup(
         )?;
         // Run button.
         draw_health_popup_button(
+            &m,
             conn,
             renderer,
             pix,
@@ -7810,8 +8132,8 @@ fn draw_health_popup(
         )?;
         // Expanded command (if shown).
         if popup.expanded.contains(&i) && popup.fix_command_y[i] >= 0 {
-            let mut cy = popup.fix_command_y[i] + HEALTH_POPUP_LINE_H - 4;
-            for line in wrap_text(&fix.command_display, HEALTH_POPUP_BODY_COLS) {
+            let mut cy = popup.fix_command_y[i] + m.health_popup_line_h - m.px(4);
+            for line in wrap_text(&fix.command_display, m.health_popup_body_cols()) {
                 if !line.is_empty() {
                     conn.change_gc(
                         gc,
@@ -7820,18 +8142,19 @@ fn draw_health_popup(
                     conn.image_text8(
                         pix,
                         gc,
-                        HEALTH_POPUP_PADDING + 8,
+                        m.health_popup_padding + m.px(8),
                         cy,
                         line.as_bytes(),
                     )?;
                 }
-                cy += HEALTH_POPUP_LINE_H;
+                cy += m.health_popup_line_h;
             }
         }
     }
 
     // Dismiss buttons.
     draw_health_popup_button(
+        &m,
         conn,
         renderer,
         pix,
@@ -7840,6 +8163,7 @@ fn draw_health_popup(
         popup.hover == Some(HealthPopupHover::Dismiss),
     )?;
     draw_health_popup_button(
+        &m,
         conn,
         renderer,
         pix,
@@ -7864,6 +8188,7 @@ fn draw_health_popup(
 }
 
 fn draw_health_popup_button(
+    m: &Metrics,
     conn: &impl Connection,
     renderer: &Renderer,
     drawable: Drawable,
@@ -7892,11 +8217,11 @@ fn draw_health_popup_button(
             height: rect.height.saturating_sub(1),
         }],
     )?;
-    let max_chars = ((rect.width as i16 - 8) / CHAR_WIDTH).max(0) as usize;
+    let max_chars = ((rect.width as i16 - m.px(8)) / m.char_width).max(0) as usize;
     let display: String = label.chars().take(max_chars).collect();
-    let lbl_w = display.len() as i16 * CHAR_WIDTH;
+    let lbl_w = display.len() as i16 * m.char_width;
     let lx = rect.x + (rect.width as i16 - lbl_w) / 2;
-    let ly = rect.y + (rect.height as i16 / 2) + 4;
+    let ly = rect.y + (rect.height as i16 / 2) + m.text_dy;
     conn.change_gc(
         renderer.gc,
         &ChangeGCAux::new().foreground(renderer.text_pixel).background(bg),
@@ -8972,6 +9297,7 @@ fn print_help() {
     println!("ENVIRONMENT:");
     println!("    PTM_TERMINAL_CMD  Terminal argv used for `+ New Terminal` (overrides $TERMINAL)");
     println!("    TERMINAL          Fallback terminal argv (used if PTM_TERMINAL_CMD is unset)");
+    println!("    PTM_SCALE         UI scale factor, e.g. 1.5 (overrides the desktop's Xft.dpi / 96)");
     println!();
     println!("See ~/.cache/ptm/ptm-warnings.log for spawn-watchdog warnings.");
 }
@@ -9402,6 +9728,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
     )?;
 
+    // UI scale (HiDPI): PTM_SCALE overrides; otherwise the desktop's
+    // Xft.dpi / 96; otherwise 1.0. Open the font at the scaled pixel size
+    // and fold its real glyph metrics into the layout before anything is
+    // sized or drawn.
+    let scale_override = std::env::var("PTM_SCALE").ok();
+    let xft_dpi = query_xft_dpi(&conn, root);
+    let scale = resolve_scale(scale_override.as_deref(), xft_dpi);
+    let (ui_font, metrics, font_name) = open_ui_font(&conn, Metrics::for_scale(scale))?;
+    let m = metrics;
+    eprintln!(
+        "ptm: ui scale {:.2} (PTM_SCALE={}, Xft.dpi={}); font {} ({}px glyph width)",
+        m.scale,
+        scale_override.as_deref().unwrap_or("unset"),
+        xft_dpi.map(|d| d.to_string()).unwrap_or_else(|| "unset".to_string()),
+        font_name,
+        m.char_width,
+    );
+
     let window: Window = conn.generate_id()?;
     let event_mask = EventMask::BUTTON_PRESS
         | EventMask::BUTTON_RELEASE
@@ -9417,8 +9761,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         root,
         0,
         0,
-        WIN_W,
-        WIN_H,
+        m.win_w,
+        m.win_h,
         0,
         WindowClass::INPUT_OUTPUT,
         0,
@@ -9445,6 +9789,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
 
     let mut app = App::new(window);
+    app.metrics = metrics;
+    app.width = m.win_w;
+    app.height = m.win_h;
     // Hydrate health board from disk before the first paint so the
     // banner reflects the last persisted state (Cluster 6).
     app.health = load_health_board();
@@ -9452,7 +9799,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // reachable via $PATH, surface that immediately rather than waiting
     // for the user's first click to time out 10s later.
     check_startup_terminal_availability(&mut app);
-    let mut renderer = Renderer::new(&conn, screen, window)?;
+    let mut renderer = Renderer::new(&conn, screen, window, ui_font, m.win_w, m.win_h)?;
 
     conn.map_window(window)?;
     conn.flush()?;
@@ -9703,7 +10050,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         && (ev.event_x as u16) < menu.width
                         && (ev.event_y as u16) < menu.height;
                     if in_menu && ev.detail == 1 {
-                        let idx = ((ev.event_y - MENU_PADDING) as usize) / MENU_ITEM_H as usize;
+                        let idx = ((ev.event_y - app.metrics.menu_padding) as usize)
+                            / app.metrics.menu_item_h as usize;
                         if idx < menu.entries.len() {
                             let action = menu.entries[idx].action.clone();
                             let target_row = menu.target_row;
@@ -9746,7 +10094,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             && (ev.event_y as u16) < menu.height;
                         let new_hover = if in_menu {
                             let idx =
-                                ((ev.event_y - MENU_PADDING) as usize) / MENU_ITEM_H as usize;
+                                ((ev.event_y - app.metrics.menu_padding) as usize)
+                                    / app.metrics.menu_item_h as usize;
                             if idx < menu.entries.len() {
                                 Some(idx)
                             } else {
@@ -10020,7 +10369,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     renderer.redraw(&conn, &app)?;
                 }
                 Event::ButtonPress(ev) if ev.event == window => {
-                    if let Some(dy) = wheel_scroll_delta(ev.detail) {
+                    if let Some(dy) = app.wheel_scroll_delta(ev.detail) {
                         // The rename field follows its row via row_y.
                         app.scroll_by(dy);
                     } else {
@@ -10123,7 +10472,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     4 | 5 => {
-                        let dy = wheel_scroll_delta(ev.detail).unwrap_or(0);
+                        let dy = app.wheel_scroll_delta(ev.detail).unwrap_or(0);
                         if app.scroll_by(dy) && app.drag.is_none() {
                             // The rows moved under a still pointer.
                             app.hover_row = app.hit_test_row(ev.event_y);
@@ -10153,7 +10502,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if let Some(ref mut drag) = app.drag {
                     drag.current_y = ev.event_y;
                     if !drag.started
-                        && (drag.current_y - drag.start_y).abs() > DRAG_THRESHOLD
+                        && (drag.current_y - drag.start_y).abs() > app.metrics.drag_threshold
                     {
                         drag.started = true;
                     }
@@ -10312,6 +10661,7 @@ fn handle_release(
     atoms: &Atoms,
     app: &mut App,
 ) -> Option<ConfirmRequest> {
+    let m = app.metrics;
     let drag = app.drag.take()?;
     if drag.started {
         let dragged_wid = match app.display_rows.get(drag.source_row) {
@@ -10346,18 +10696,18 @@ fn handle_release(
             // Compute click x relative to the row's left edge so the close
             // band hit-test agrees with the rendered glyph position.
             let row_left = if group_id.is_some() {
-                app.item_x() + GROUP_INDENT
+                app.item_x() + m.group_indent
             } else {
                 app.item_x()
             };
             let row_w = if group_id.is_some() {
-                (app.item_w() as i16 - GROUP_INDENT) as i16
+                (app.item_w() as i16 - m.group_indent) as i16
             } else {
                 app.item_w() as i16
             };
             let local_x = drag.start_x - row_left;
             if let Some(req) =
-                dispatch_session_click(&name, group_id, local_x, row_w)
+                dispatch_session_click(&m, &name, group_id, local_x, row_w)
             {
                 return Some(req);
             }
@@ -10459,8 +10809,9 @@ mod tests {
 
     // ── Scrolling ──
     //
-    // App::new's window is WIN_H (600) tall; rows start at list_top() (38)
-    // and are ITEM_H + ITEM_SPACING (30) apart, so 18 rows fit.
+    // App::new uses Metrics::default() (scale 1.0): the window is 600 px
+    // tall, rows start at list_top() (38) and are row_pitch() (30) apart,
+    // so 18 rows fit.
 
     fn app_with_rows(n: u32) -> App {
         let mut app = make_app();
@@ -10471,7 +10822,7 @@ mod tests {
         app
     }
 
-    const ROW_PITCH: i16 = ITEM_H as i16 + ITEM_SPACING;
+    const ROW_PITCH: i16 = 30;
 
     #[test]
     fn no_scroll_when_rows_fit() {
@@ -10485,9 +10836,23 @@ mod tests {
     #[test]
     fn max_scroll_reveals_last_row_with_bottom_padding() {
         let app = app_with_rows(25);
-        let content_bottom = app.list_top() + 25 * ROW_PITCH + SCROLL_BOTTOM_PAD;
+        assert_eq!(app.row_pitch(), ROW_PITCH);
+        let content_bottom = app.list_top() + 25 * ROW_PITCH + app.scroll_bottom_pad();
         assert_eq!(app.max_scroll(), content_bottom - app.height as i16);
         assert!(app.max_scroll() > 0);
+    }
+
+    #[test]
+    fn scroll_geometry_scales_with_metrics() {
+        let mut app = app_with_rows(25);
+        app.metrics = Metrics::for_scale(1.5);
+        app.set_size(app.width, 900); // 600 px at 1.5x
+        assert_eq!(app.row_pitch(), 45);
+        assert_eq!(app.wheel_scroll_delta(5), Some(90));
+        let content_bottom = app.list_top() + 25 * 45 + app.scroll_bottom_pad();
+        assert_eq!(app.max_scroll(), content_bottom - 900);
+        app.scroll_by(2 * 45);
+        assert_eq!(app.hit_test_row(app.list_top() + 5), Some(2));
     }
 
     #[test]
@@ -10538,26 +10903,27 @@ mod tests {
         let mut app = app_with_rows(25);
         app.scroll_by(ROW_PITCH / 2); // row 0 half under the header
         let y = app.list_clip_top() - 1;
-        assert!(app.row_y(0) <= y && y < app.row_y(0) + ITEM_H as i16);
+        assert!(app.row_y(0) <= y && y < app.row_y(0) + app.metrics.item_h as i16);
         assert_eq!(app.hit_test_row(y), None);
     }
 
     #[test]
     fn wheel_buttons_map_to_scroll_steps() {
-        assert_eq!(wheel_scroll_delta(4), Some(-WHEEL_SCROLL_PX));
-        assert_eq!(wheel_scroll_delta(5), Some(WHEEL_SCROLL_PX));
-        assert_eq!(wheel_scroll_delta(1), None);
-        assert_eq!(wheel_scroll_delta(3), None);
+        let app = make_app();
+        assert_eq!(app.wheel_scroll_delta(4), Some(-2 * ROW_PITCH));
+        assert_eq!(app.wheel_scroll_delta(5), Some(2 * ROW_PITCH));
+        assert_eq!(app.wheel_scroll_delta(1), None);
+        assert_eq!(app.wheel_scroll_delta(3), None);
     }
 
     #[test]
     fn scrollbar_thumb_tracks_offset() {
         let mut app = app_with_rows(40);
         let track_top = app.list_clip_top();
-        let track_bottom = app.height as i16 - SCROLL_BOTTOM_PAD;
+        let track_bottom = app.height as i16 - app.scroll_bottom_pad();
         let (y, h) = app.scrollbar_thumb().expect("overflowing list shows a thumb");
         assert_eq!(y, track_top);
-        assert!(h as i16 >= SCROLLBAR_MIN_THUMB && (h as i16) < track_bottom - track_top);
+        assert!(h as i16 >= BASE_SCROLLBAR_MIN_THUMB && (h as i16) < track_bottom - track_top);
         app.scroll_by(10_000);
         let (y, h) = app.scrollbar_thumb().unwrap();
         assert_eq!(y + h as i16, track_bottom);
@@ -10715,21 +11081,21 @@ mod tests {
         let app = make_app();
         let y0 = app.row_y(0);
         let y1 = app.row_y(1);
-        assert_eq!(y0, ITEM_Y_START);
-        assert_eq!(y1, ITEM_Y_START + ITEM_H as i16 + ITEM_SPACING);
+        assert_eq!(y0, Metrics::default().item_y_start);
+        assert_eq!(y1, Metrics::default().item_y_start + BASE_ITEM_H as i16 + BASE_ITEM_SPACING);
     }
 
     #[test]
     fn item_width_adapts_to_window_width() {
         let mut app = make_app();
         app.width = 250;
-        assert_eq!(app.item_w(), 250 - ITEM_MARGIN as u16 * 2);
+        assert_eq!(app.item_w(), 250 - BASE_ITEM_MARGIN as u16 * 2);
 
         app.width = 400;
-        assert_eq!(app.item_w(), 400 - ITEM_MARGIN as u16 * 2);
+        assert_eq!(app.item_w(), 400 - BASE_ITEM_MARGIN as u16 * 2);
 
         app.width = 100;
-        assert_eq!(app.item_w(), 100 - ITEM_MARGIN as u16 * 2);
+        assert_eq!(app.item_w(), 100 - BASE_ITEM_MARGIN as u16 * 2);
     }
 
     #[test]
@@ -10739,10 +11105,10 @@ mod tests {
         add_item(&mut app, 2, "B");
         app.build_display_rows();
 
-        let mid_row0 = app.row_y(0) + ITEM_H as i16 / 2;
+        let mid_row0 = app.row_y(0) + BASE_ITEM_H as i16 / 2;
         assert_eq!(app.hit_test_row(mid_row0), Some(0));
 
-        let mid_row1 = app.row_y(1) + ITEM_H as i16 / 2;
+        let mid_row1 = app.row_y(1) + BASE_ITEM_H as i16 / 2;
         assert_eq!(app.hit_test_row(mid_row1), Some(1));
     }
 
@@ -10753,7 +11119,7 @@ mod tests {
         app.build_display_rows();
 
         // Below all items
-        let below = app.row_y(0) + ITEM_H as i16 + 100;
+        let below = app.row_y(0) + BASE_ITEM_H as i16 + 100;
         assert_eq!(app.hit_test_row(below), None);
         // Above all items
         assert_eq!(app.hit_test_row(0), None);
@@ -10935,7 +11301,7 @@ mod tests {
         // display_rows: [Header(0), Window(1,g0), Window(2,None)]
 
         // Drag window 2 (row 2) onto group header (row 0)
-        let header_y = app.row_y(0) + ITEM_H as i16 / 2;
+        let header_y = app.row_y(0) + BASE_ITEM_H as i16 / 2;
         app.handle_drop(2, header_y);
 
         // Stage G classifier: drop on header → JoinGroup at position 0,
@@ -10960,9 +11326,9 @@ mod tests {
         // display_rows: [Header(0), Window(1,g0), Window(2,g0), Window(3,None)]
 
         // Drag B (row 2, in group) to y just past row 2's bottom — within the
-        // ITEM_SPACING gap before row 3 starts. Pre-G this ejected B; post-G
+        // BASE_ITEM_SPACING gap before row 3 starts. Pre-G this ejected B; post-G
         // it stays in group as a (no-op) reorder.
-        let last_member_bottom = app.row_y(2) + ITEM_H as i16 + 1;
+        let last_member_bottom = app.row_y(2) + BASE_ITEM_H as i16 + 1;
         app.handle_drop(2, last_member_bottom);
 
         assert_eq!(app.groups[0].live_wids(), vec![1, 2], "still in group");
@@ -10999,7 +11365,7 @@ mod tests {
         app.add_to_group(0, 2);
         app.last_drop_highlight = None;
         // Drop B onto itself (no-op)
-        let on_self = app.row_y(2) + ITEM_H as i16 / 2;
+        let on_self = app.row_y(2) + BASE_ITEM_H as i16 / 2;
         app.handle_drop(2, on_self);
         assert!(app.last_drop_highlight.is_none());
     }
@@ -11019,7 +11385,7 @@ mod tests {
         app.clear_dirty();
         // Drop window 2 (row 2) right at row 2's mid — should classify as
         // ReorderInGroup{gid:0,to:2} which equals sp+1=2 → no-op.
-        let on_self = app.row_y(2) + ITEM_H as i16 / 2;
+        let on_self = app.row_y(2) + BASE_ITEM_H as i16 / 2;
         app.handle_drop(2, on_self);
 
         assert_eq!(app.groups[0].live_wids(), vec![1, 2], "order preserved");
@@ -14416,14 +14782,14 @@ mod tests {
     fn header_button_hit_test_top_region() {
         let app = make_app();
         assert!(app.hit_test_header_button(0));
-        assert!(app.hit_test_header_button((HEADER_H - 1) as i16));
+        assert!(app.hit_test_header_button((BASE_ITEM_H - 1) as i16));
     }
 
     #[test]
     fn header_button_hit_test_below_header_is_false() {
         let app = make_app();
-        assert!(!app.hit_test_header_button(HEADER_H as i16));
-        assert!(!app.hit_test_header_button(HEADER_H as i16 + 10));
+        assert!(!app.hit_test_header_button(BASE_ITEM_H as i16));
+        assert!(!app.hit_test_header_button(BASE_ITEM_H as i16 + 10));
     }
 
     #[test]
@@ -15021,7 +15387,7 @@ mod tests {
     #[test]
     fn classify_drop_into_group_body_bottom_half_joins_at_next_pos() {
         let app = setup_classifier_app();
-        let row1_bottom_y = app.row_y(1) + ITEM_H as i16 - 1;
+        let row1_bottom_y = app.row_y(1) + BASE_ITEM_H as i16 - 1;
         assert_eq!(
             super::classify_drop(&app, 3, row1_bottom_y),
             super::DropTarget::JoinGroup { gid: 0, at: 1 }
@@ -15034,7 +15400,7 @@ mod tests {
         // of a group still counts as in-group (joins at end), not eject.
         let app = setup_classifier_app();
         // Last member is row 2; spacing below extends to row_y(3).
-        let in_spacing = app.row_y(2) + ITEM_H as i16 + 1;
+        let in_spacing = app.row_y(2) + BASE_ITEM_H as i16 + 1;
         assert_eq!(
             super::classify_drop(&app, 3, in_spacing),
             super::DropTarget::JoinGroup { gid: 0, at: 2 }
@@ -15056,7 +15422,7 @@ mod tests {
     fn classify_drop_on_member_from_outside_joins_at_pos() {
         // Drop window C (ungrouped, row 3) onto member row 2 — bottom half.
         let app = setup_classifier_app();
-        let row2_bottom = app.row_y(2) + ITEM_H as i16 - 1;
+        let row2_bottom = app.row_y(2) + BASE_ITEM_H as i16 - 1;
         assert_eq!(
             super::classify_drop(&app, 3, row2_bottom),
             super::DropTarget::JoinGroup { gid: 0, at: 2 }
@@ -15088,7 +15454,7 @@ mod tests {
     #[test]
     fn classify_drop_past_last_row_is_insert_at_end() {
         let app = setup_classifier_app();
-        let below = app.row_y(3) + (ITEM_H as i16) * 5;
+        let below = app.row_y(3) + (BASE_ITEM_H as i16) * 5;
         assert_eq!(
             super::classify_drop(&app, 1, below),
             super::DropTarget::InsertAtEnd
@@ -16663,33 +17029,33 @@ mod tests {
 
     #[test]
     fn top_buttons_layout_one_button_when_tmux_unavailable() {
-        let (left, right_opt) = super::top_buttons_layout(false, 250, 0);
+        let (left, right_opt) = super::top_buttons_layout(&Metrics::default(), false, 250, 0);
         assert!(right_opt.is_none(), "no right button when tmux unavailable");
-        assert_eq!(left.x, ITEM_MARGIN);
+        assert_eq!(left.x, BASE_ITEM_MARGIN);
         // Full width minus margins.
-        assert_eq!(left.width as i16, 250 - ITEM_MARGIN * 2);
+        assert_eq!(left.width as i16, 250 - BASE_ITEM_MARGIN * 2);
     }
 
     #[test]
     fn top_buttons_layout_two_buttons_when_tmux_available() {
-        let (left, right_opt) = super::top_buttons_layout(true, 250, 0);
+        let (left, right_opt) = super::top_buttons_layout(&Metrics::default(), true, 250, 0);
         let right = right_opt.expect("expected right button when tmux available");
-        // Side-by-side, separated by TOP_BUTTON_GAP.
-        assert_eq!(right.x, left.x + left.width as i16 + super::TOP_BUTTON_GAP);
+        // Side-by-side, separated by BASE_TOP_BUTTON_GAP.
+        assert_eq!(right.x, left.x + left.width as i16 + super::BASE_TOP_BUTTON_GAP);
         // Widths within 1px (rounding lands in right rect).
         let diff = (left.width as i32 - right.width as i32).abs();
         assert!(diff <= 1, "widths must differ by at most 1px (got {} vs {})", left.width, right.width);
         // Both inside the available area.
         assert!(
-            left.x + left.width as i16 + super::TOP_BUTTON_GAP + right.width as i16
-                <= 250 - ITEM_MARGIN
+            left.x + left.width as i16 + super::BASE_TOP_BUTTON_GAP + right.width as i16
+                <= 250 - BASE_ITEM_MARGIN
         );
     }
 
     #[test]
     fn top_buttons_layout_offsets_by_banner_height() {
-        let (without, _) = super::top_buttons_layout(false, 250, 0);
-        let (with, _) = super::top_buttons_layout(false, 250, 20);
+        let (without, _) = super::top_buttons_layout(&Metrics::default(), false, 250, 0);
+        let (with, _) = super::top_buttons_layout(&Metrics::default(), false, 250, 20);
         assert_eq!(with.y - without.y, 20, "banner offset must push buttons down");
         assert_eq!(with.x, without.x);
         assert_eq!(with.width, without.width);
@@ -16700,7 +17066,7 @@ mod tests {
         let mut app = make_app();
         app.tmux_available = true;
         app.width = 250;
-        let (left, _) = super::top_buttons_layout(true, 250, 0);
+        let (left, _) = super::top_buttons_layout(&Metrics::default(), true, 250, 0);
         let center_x = left.x + (left.width as i16 / 2);
         let center_y = left.y + (left.height as i16 / 2);
         assert_eq!(
@@ -16714,7 +17080,7 @@ mod tests {
         let mut app = make_app();
         app.tmux_available = true;
         app.width = 250;
-        let (_, right_opt) = super::top_buttons_layout(true, 250, 0);
+        let (_, right_opt) = super::top_buttons_layout(&Metrics::default(), true, 250, 0);
         let right = right_opt.unwrap();
         let center_x = right.x + (right.width as i16 / 2);
         let center_y = right.y + (right.height as i16 / 2);
@@ -16731,7 +17097,7 @@ mod tests {
         app.width = 250;
         // Click anywhere in the header band — should always be NewTerminal,
         // never NewTmux.
-        for x in [ITEM_MARGIN + 5, 100, 200, 250 - ITEM_MARGIN - 1] {
+        for x in [BASE_ITEM_MARGIN + 5, 100, 200, 250 - BASE_ITEM_MARGIN - 1] {
             let result = app.hit_test_top_buttons(x, 5);
             assert_eq!(
                 result,
@@ -16748,7 +17114,7 @@ mod tests {
         app.tmux_available = true;
         app.width = 250;
         // Below the header row.
-        assert!(app.hit_test_top_buttons(100, HEADER_H as i16 + 5).is_none());
+        assert!(app.hit_test_top_buttons(100, BASE_ITEM_H as i16 + 5).is_none());
         // Above the row.
         assert!(app.hit_test_top_buttons(100, -1).is_none());
     }
@@ -16783,7 +17149,7 @@ mod tests {
             super::DropTarget::NoOp
         );
         // And onto 'b' (lower half too).
-        let body_y_b = app.row_y(3) + (ITEM_H as i16) - 2;
+        let body_y_b = app.row_y(3) + (BASE_ITEM_H as i16) - 2;
         assert_eq!(
             super::classify_drop(&app, 0, body_y_b),
             super::DropTarget::NoOp
@@ -16879,10 +17245,11 @@ mod tests {
     fn hit_test_session_close_button_inside_band() {
         let row_w: i16 = 220;
         // Just inside the right edge.
-        assert!(super::hit_test_session_close_button(row_w - 1, row_w));
+        assert!(super::hit_test_session_close_button(&Metrics::default(), row_w - 1, row_w));
         // Middle of band.
         assert!(super::hit_test_session_close_button(
-            row_w - super::SESSION_CLOSE_BAND_WIDTH / 2,
+            &Metrics::default(),
+            row_w - super::BASE_SESSION_CLOSE_BAND_WIDTH / 2,
             row_w,
         ));
     }
@@ -16891,10 +17258,11 @@ mod tests {
     fn hit_test_session_close_button_outside_band() {
         let row_w: i16 = 220;
         // Far left.
-        assert!(!super::hit_test_session_close_button(8, row_w));
+        assert!(!super::hit_test_session_close_button(&Metrics::default(), 8, row_w));
         // Just left of the band.
         assert!(!super::hit_test_session_close_button(
-            row_w - super::SESSION_CLOSE_BAND_WIDTH - 1,
+            &Metrics::default(),
+            row_w - super::BASE_SESSION_CLOSE_BAND_WIDTH - 1,
             row_w,
         ));
     }
@@ -16902,7 +17270,7 @@ mod tests {
     #[test]
     fn hit_test_session_close_button_at_left_edge() {
         let row_w: i16 = 220;
-        assert!(!super::hit_test_session_close_button(0, row_w));
+        assert!(!super::hit_test_session_close_button(&Metrics::default(), 0, row_w));
     }
 
     // ── T4.8: single-click [x] dispatch ──
@@ -16911,7 +17279,7 @@ mod tests {
     fn click_close_band_on_grouped_session_returns_kill_request() {
         let row_w: i16 = 220;
         let local_x = row_w - 4; // inside the close band
-        let req = super::dispatch_session_click("demo", Some(0), local_x, row_w)
+        let req = super::dispatch_session_click(&Metrics::default(), "demo", Some(0), local_x, row_w)
             .expect("expected kill request");
         assert!(
             matches!(req.action, super::ConfirmAction::KillSession(ref n) if n == "demo"),
@@ -16925,7 +17293,7 @@ mod tests {
     fn click_session_body_returns_no_request() {
         let row_w: i16 = 220;
         let local_x = 50; // far from the close band
-        assert!(super::dispatch_session_click("demo", Some(0), local_x, row_w).is_none());
+        assert!(super::dispatch_session_click(&Metrics::default(), "demo", Some(0), local_x, row_w).is_none());
     }
 
     #[test]
@@ -16935,15 +17303,15 @@ mod tests {
         // must not trigger — fall through to the normal click path.
         let row_w: i16 = 220;
         let local_x = row_w - 4;
-        assert!(super::dispatch_session_click("demo", None, local_x, row_w).is_none());
+        assert!(super::dispatch_session_click(&Metrics::default(), "demo", None, local_x, row_w).is_none());
     }
 
     #[test]
     fn hit_test_session_close_button_past_right_edge() {
         let row_w: i16 = 220;
         // Just past the row — out of bounds, not a click.
-        assert!(!super::hit_test_session_close_button(row_w, row_w));
-        assert!(!super::hit_test_session_close_button(row_w + 5, row_w));
+        assert!(!super::hit_test_session_close_button(&Metrics::default(), row_w, row_w));
+        assert!(!super::hit_test_session_close_button(&Metrics::default(), row_w + 5, row_w));
     }
 
     #[test]
@@ -16963,7 +17331,7 @@ mod tests {
         let mut app = make_app();
         app.tmux_available = true;
         app.width = 250;
-        let (left, _) = super::top_buttons_layout(true, 250, 0);
+        let (left, _) = super::top_buttons_layout(&Metrics::default(), true, 250, 0);
         // The gap is between the two buttons.
         let gap_x = left.x + left.width as i16 + 1;
         let gap_y = left.y + (left.height as i16 / 2);
@@ -18106,7 +18474,7 @@ mod tests {
         app.health.state = super::HealthState::Broken;
         app.width = 250;
         // Centre of the banner band.
-        assert!(app.hit_test_health_banner(125, super::HEALTH_BANNER_H as i16 / 2));
+        assert!(app.hit_test_health_banner(125, super::BASE_HEALTH_BANNER_H as i16 / 2));
     }
 
     #[test]
@@ -18115,7 +18483,7 @@ mod tests {
         app.health.state = super::HealthState::Broken;
         app.width = 250;
         // Below the banner row.
-        assert!(!app.hit_test_health_banner(125, super::HEALTH_BANNER_H as i16 + 1));
+        assert!(!app.hit_test_health_banner(125, super::BASE_HEALTH_BANNER_H as i16 + 1));
         // Above (negative y).
         assert!(!app.hit_test_health_banner(125, -1));
     }
@@ -18558,8 +18926,8 @@ mod tests {
             ],
         };
         let (w, h, show, run, _cmd_y, dismiss, dismiss_ur) =
-            super::health_popup_layout(&diag, &HashSet::new());
-        assert_eq!(w, super::HEALTH_POPUP_W);
+            super::health_popup_layout(&Metrics::default(), &diag, &HashSet::new());
+        assert_eq!(w, super::BASE_HEALTH_POPUP_W);
         assert!(h > 0);
         assert_eq!(show.len(), 2);
         assert_eq!(run.len(), 2);
@@ -18589,11 +18957,11 @@ mod tests {
             }],
         };
         let (_w_collapsed, h_collapsed, _, _, _, _, _) =
-            super::health_popup_layout(&diag, &HashSet::new());
+            super::health_popup_layout(&Metrics::default(), &diag, &HashSet::new());
         let mut expanded = HashSet::new();
         expanded.insert(0);
         let (_w_expanded, h_expanded, _, _, cmd_y, _, _) =
-            super::health_popup_layout(&diag, &expanded);
+            super::health_popup_layout(&Metrics::default(), &diag, &expanded);
         assert!(
             h_expanded > h_collapsed,
             "expanded popup must be taller (collapsed {}, expanded {})",
@@ -18884,5 +19252,236 @@ mod tests {
             "PATH-resolved x-terminal-emulator → wrapper should pick `-e`, got {:?}",
             argv
         );
+    }
+
+    // ── HiDPI scaling: Xft.dpi detection, PTM_SCALE override, Metrics ──
+
+    #[test]
+    fn parse_xft_dpi_reads_value_from_resource_manager_blob() {
+        let blob = "Xft.antialias:\t1\nXft.dpi:\t144\nXft.hinting:\t1\n";
+        assert_eq!(super::parse_xft_dpi(blob), Some(144.0));
+    }
+
+    #[test]
+    fn parse_xft_dpi_accepts_fractional_and_padded_values() {
+        assert_eq!(super::parse_xft_dpi("Xft.dpi:  120.5  \n"), Some(120.5));
+        assert_eq!(super::parse_xft_dpi("*.foo: bar\nXft.dpi:96"), Some(96.0));
+    }
+
+    #[test]
+    fn parse_xft_dpi_returns_none_when_missing_or_invalid() {
+        assert_eq!(super::parse_xft_dpi(""), None);
+        assert_eq!(super::parse_xft_dpi("Xft.antialias:\t1\n"), None);
+        assert_eq!(super::parse_xft_dpi("Xft.dpi:\tabc\n"), None);
+        assert_eq!(super::parse_xft_dpi("Xft.dpi:\t0\n"), None);
+        assert_eq!(super::parse_xft_dpi("Xft.dpi:\t-96\n"), None);
+        // A different resource that merely contains the name must not match.
+        assert_eq!(super::parse_xft_dpi("Foo.Xft.dpi:\t200\n"), None);
+    }
+
+    #[test]
+    fn resolve_scale_defaults_to_one_without_any_signal() {
+        assert_eq!(super::resolve_scale(None, None), 1.0);
+    }
+
+    #[test]
+    fn resolve_scale_derives_from_xft_dpi() {
+        assert_eq!(super::resolve_scale(None, Some(96.0)), 1.0);
+        assert_eq!(super::resolve_scale(None, Some(144.0)), 1.5);
+        assert_eq!(super::resolve_scale(None, Some(192.0)), 2.0);
+    }
+
+    #[test]
+    fn resolve_scale_env_override_wins_over_xft_dpi() {
+        assert_eq!(super::resolve_scale(Some("1.25"), Some(144.0)), 1.25);
+        assert_eq!(super::resolve_scale(Some(" 2 "), None), 2.0);
+    }
+
+    #[test]
+    fn resolve_scale_ignores_unparseable_override() {
+        assert_eq!(super::resolve_scale(Some("big"), Some(144.0)), 1.5);
+        assert_eq!(super::resolve_scale(Some(""), None), 1.0);
+        assert_eq!(super::resolve_scale(Some("-1"), Some(144.0)), 1.5);
+        assert_eq!(super::resolve_scale(Some("NaN"), None), 1.0);
+    }
+
+    #[test]
+    fn resolve_scale_clamps_to_sane_range() {
+        assert_eq!(super::resolve_scale(Some("10"), None), super::MAX_SCALE);
+        assert_eq!(super::resolve_scale(Some("0.1"), None), super::MIN_SCALE);
+        assert_eq!(super::resolve_scale(None, Some(2000.0)), super::MAX_SCALE);
+    }
+
+    #[test]
+    fn default_metrics_match_the_legacy_96dpi_layout() {
+        // Scale 1.0 must reproduce the pre-scaling layout pixel-for-pixel,
+        // so machines without HiDPI settings see no change at all.
+        let m = Metrics::default();
+        assert_eq!(m.scale, 1.0);
+        assert_eq!(m.font_px, 13);
+        assert_eq!(m.win_w, 250);
+        assert_eq!(m.win_h, 600);
+        assert_eq!(m.item_margin, 8);
+        assert_eq!(m.item_h, 28);
+        assert_eq!(m.item_spacing, 2);
+        assert_eq!(m.header_h, 28);
+        assert_eq!(m.item_y_start, 38);
+        assert_eq!(m.drag_threshold, 5);
+        assert_eq!(m.group_indent, 16);
+        assert_eq!(m.menu_item_h, 24);
+        assert_eq!(m.menu_padding, 4);
+        assert_eq!(m.menu_min_w, 180);
+        assert_eq!(m.confirm_min_w, 240);
+        assert_eq!(m.confirm_button_h, 26);
+        assert_eq!(m.confirm_button_w, 64);
+        assert_eq!(m.confirm_padding, 12);
+        assert_eq!(m.top_button_gap, 4);
+        assert_eq!(m.char_width, 8);
+        assert_eq!(m.text_dy, 4);
+        assert_eq!(m.session_close_band_width, 16);
+        assert_eq!(m.health_banner_h, 18);
+        assert_eq!(m.health_banner_gap, 2);
+        assert_eq!(m.health_popup_w, 380);
+        assert_eq!(m.health_popup_body_cols(), 44);
+    }
+
+    #[test]
+    fn metrics_for_scale_one_and_a_half_scales_every_dimension() {
+        let m = Metrics::for_scale(1.5);
+        assert_eq!(m.font_px, 20); // 19.5 rounds up
+        assert_eq!(m.win_w, 375);
+        assert_eq!(m.item_h, 42);
+        assert_eq!(m.item_spacing, 3);
+        assert_eq!(m.header_h, 42);
+        assert_eq!(m.item_y_start, 42 + 3 + 12);
+        assert_eq!(m.group_indent, 24);
+        assert_eq!(m.menu_item_h, 36);
+        assert_eq!(m.menu_min_w, 270);
+        assert_eq!(m.char_width, 12);
+        assert_eq!(m.text_dy, 6);
+        assert_eq!(m.session_close_band_width, 24);
+        assert_eq!(m.health_banner_h, 27);
+        assert_eq!(m.health_popup_w, 570);
+        // Popup width and char width scale together, so the wrap column
+        // count stays the same as at 96 DPI.
+        assert_eq!(m.health_popup_body_cols(), 44);
+    }
+
+    #[test]
+    fn metrics_px_scales_ad_hoc_offsets_but_never_to_zero() {
+        let m = Metrics::for_scale(1.5);
+        assert_eq!(m.px(8), 12);
+        assert_eq!(m.px(3), 5);
+        assert_eq!(m.px(0), 0);
+        let small = Metrics::for_scale(MIN_SCALE);
+        assert_eq!(small.px(1), 1);
+    }
+
+    #[test]
+    fn metrics_with_font_uses_real_glyph_metrics() {
+        // Real font metrics replace the estimates: char width directly,
+        // and the vertical-centring offset from ascent/descent.
+        let m = Metrics::for_scale(1.5).with_font(11, 16, 4);
+        assert_eq!(m.char_width, 11);
+        assert_eq!(m.text_dy, 6); // (16 - 4) / 2
+        // Nimbus Mono L 13px reports ascent 10 / descent 3 → 4 (legacy +4).
+        let d = Metrics::default().with_font(8, 10, 3);
+        assert_eq!(d.text_dy, 4);
+    }
+
+    #[test]
+    fn metrics_with_font_ignores_nonsense_glyph_metrics() {
+        let base = Metrics::for_scale(1.5);
+        let m = base.with_font(0, 0, 0);
+        assert_eq!(m.char_width, base.char_width);
+        assert_eq!(m.text_dy, base.text_dy);
+    }
+
+    #[test]
+    fn scaled_app_rows_hit_test_at_scaled_positions() {
+        let mut app = make_app();
+        app.metrics = Metrics::for_scale(1.5);
+        add_item(&mut app, 1, "A");
+        add_item(&mut app, 2, "B");
+        app.build_display_rows();
+        assert_eq!(app.row_y(0), 57);
+        assert_eq!(app.row_y(1), 57 + 42 + 3);
+        // y=90 is inside row 0 at 1.5x (57..99) but would be in row 1's
+        // territory at 1x — proves hit-testing follows the metrics.
+        assert_eq!(app.hit_test_row(90), Some(0));
+        assert_eq!(app.hit_test_row(57 + 42 + 3 + 41), Some(1));
+        assert_eq!(app.hit_test_row(57 + 42 + 3 + 42), None);
+    }
+
+    #[test]
+    fn scaled_top_buttons_layout_uses_scaled_height_and_margin() {
+        let m = Metrics::for_scale(2.0);
+        let (left, right) = super::top_buttons_layout(&m, true, 500, 0);
+        let right = right.unwrap();
+        assert_eq!(left.x, 16);
+        assert_eq!(left.y, 8);
+        assert_eq!(left.height, 56);
+        assert_eq!(right.x + right.width as i16, 500 - 16);
+    }
+
+    #[test]
+    fn scaled_session_close_band_widens_with_scale() {
+        let m = Metrics::for_scale(2.0);
+        let row_w = 300;
+        // 32 px band at 2x: x = row_w - 30 is inside at 2x, outside at 1x.
+        assert!(super::hit_test_session_close_button(&m, row_w - 30, row_w));
+        assert!(!super::hit_test_session_close_button(
+            &Metrics::default(),
+            row_w - 30,
+            row_w
+        ));
+    }
+
+    #[test]
+    fn scaled_confirm_popup_layout_grows_with_scale() {
+        let (w1, h1, yes1, _) = super::confirm_popup_layout(&Metrics::default(), "Kill?");
+        let (w2, h2, yes2, _) = super::confirm_popup_layout(&Metrics::for_scale(2.0), "Kill?");
+        assert_eq!(w2, w1 * 2);
+        assert_eq!(h2, h1 * 2);
+        assert_eq!(yes2.width, yes1.width * 2);
+    }
+
+    #[test]
+    fn font_xlfd_candidates_request_scaled_pixel_size_with_legacy_fallback() {
+        let c = super::font_xlfd_candidates(20);
+        assert_eq!(c[0], "-urw-nimbus mono l-regular-r-normal--20-*-*-*-*-*-iso8859-1");
+        assert!(c.iter().any(|x| x.contains("-misc-fixed-") && x.contains("--20-")));
+        // Last resort is the exact legacy 13px fixed font, which every X
+        // server ships.
+        assert_eq!(
+            c.last().unwrap(),
+            "-misc-fixed-medium-r-normal--13-120-75-75-c-70-iso8859-1"
+        );
+    }
+
+    // ── Desktop notifications must never fire from unit tests ──
+
+    #[test]
+    fn wedge_transition_records_notification_instead_of_running_notify_send() {
+        // Regression: tests that drive the health board to Broken used to
+        // spawn the real `notify-send`, popping a critical "PTM: terminals
+        // not opening / gnome-terminal-server spawn wedged" alert on the
+        // developer's desktop on every `cargo test`.
+        with_isolated_cache_home(|_cache| {
+            super::take_test_notifications();
+            let mut app = fresh_app();
+            app.record_health_failure(super::HealthEvent {
+                at: 1000,
+                kind: super::HealthEventKind::SpawnWedged,
+                terminal: Some("gnome-terminal-server".to_string()),
+            });
+            assert_eq!(
+                super::take_test_notifications(),
+                vec![(
+                    "PTM: terminals not opening".to_string(),
+                    "gnome-terminal-server spawn wedged".to_string()
+                )]
+            );
+        });
     }
 }

@@ -74,6 +74,19 @@ PTM_TERMINAL_CMD=gnome-terminal --profile=MyProfile
 
 Values are split on whitespace, so args containing spaces aren't supported directly — wrap those in a shell script (`~/.local/bin/my-terminal`) and point `PTM_TERMINAL_CMD` at it.
 
+### HiDPI / font size
+
+PTM sizes its font and layout from the desktop's text-scaling setting, read from `Xft.dpi` in the X resource database (`xrdb -query | grep dpi`). GNOME, Cinnamon, MATE, XFCE and KDE all publish their scaling there, so PTM matches your terminal and other GTK/Qt apps automatically. The scale is `Xft.dpi / 96`: `Xft.dpi: 144` (Cinnamon "text scaling 1.5") gives a 1.5× sidebar; no `Xft.dpi` at all keeps the original 96-DPI layout.
+
+To override the detected value on one machine, set `PTM_SCALE` (clamped to 0.5–4.0):
+
+```
+# ~/.config/environment.d/99-ptm.conf
+PTM_SCALE=1.25
+```
+
+PTM prints the scale and font it chose on stderr at startup (`ptm: ui scale 1.50 (PTM_SCALE=unset, Xft.dpi=144); font ...`). The scale is read once at startup, so restart PTM after changing the desktop's text scaling. A window size you saved earlier (by resizing the sidebar) is restored as-is; drag the edge to resize if it now looks narrow.
+
 ### Tmux status bar
 
 Click-to-attach runs `tmux attach-session` inside the new terminal, which shows tmux's default green status bar at the bottom. To disable it globally:

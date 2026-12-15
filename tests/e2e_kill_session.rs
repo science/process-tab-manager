@@ -210,3 +210,13 @@ fn sidebar_order_survives_desktop_switch_and_wm_restart() {
         out
     );
 }
+
+#[test]
+fn wheel_scrolls_list_and_clicks_hit_offscreen_rows() {
+    let (ok, out) = run_e2e_script("scroll_reaches_offscreen_rows.sh");
+    assert!(
+        ok,
+        "mouse wheel should scroll an overflowing list and clicks should land on the row shown\n{}",
+        out
+    );
+}

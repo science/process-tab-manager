@@ -9,7 +9,7 @@ source "$HOME/.cargo/env"
 ./build.sh dev                                                    # Build dev binary into /tmp/ptm-dev (run in place)
 ./build.sh release                                                # Build + copy binary to ~/.local/bin/ptm (persistent)
 ./install.sh                                                      # build.sh release + desktop entry/icon/tmux dep
-CARGO_TARGET_DIR=/tmp/ptm-dev cargo test                          # 519 unit + 11 e2e (Xvfb, ~50s)
+CARGO_TARGET_DIR=/tmp/ptm-dev cargo test                          # 530 unit + 12 e2e (Xvfb, ~60s)
 CARGO_TARGET_DIR=/tmp/ptm-dev cargo test --bin ptm                # unit tests only (~50ms)
 CARGO_TARGET_DIR=/tmp/ptm-dev cargo test --test e2e_kill_session  # only the e2e suite (~25s)
 DISPLAY=:0 /tmp/ptm-dev/release/ptm                               # Run dev build (needs X11 desktop)
@@ -20,7 +20,7 @@ The crate is a single-binary package (no `[lib]` target), so unit tests live und
 
 **Dev vs production**: `build.sh` owns the build+place logic. Both modes compile into `/tmp` because `~/dev` is a `noexec` virtiofs mount — a binary built into the repo fails with "Bad address (os error 14)" (see `fix-virtiofs-exec.md`). `dev` targets `/tmp/ptm-dev` and you run it in place; `release` targets `/tmp/ptm-target` and then **copies** the binary to `~/.local/bin/ptm`. The copy (not a symlink into `/tmp`) is deliberate: `/tmp` is wiped on every reboot, so a symlink would dangle and PTM would look uninstalled after a restart — `~/.local/bin` is on persistent, exec-capable ext4. Separate target dirs keep a dev rebuild from clobbering the release artifact.
 
-**System dependencies**: building needs Rust + X11 dev headers. Running needs an X11 display. The e2e suite is driven by `tests/e2e_kill_session.rs`, a thin Cargo integration wrapper that shells out to one shell script per `#[test]`. Eleven scripts live under `tests/e2e/`:
+**System dependencies**: building needs Rust + X11 dev headers. Running needs an X11 display. The e2e suite is driven by `tests/e2e_kill_session.rs`, a thin Cargo integration wrapper that shells out to one shell script per `#[test]`. Twelve scripts live under `tests/e2e/`:
 
 - `menu_kills_session.sh` — right-click → Kill Session via the context menu, popup-accept path.
 - `x_button_kills_session.sh` — click the `[x]` glyph on a session row, popup-accept path.
@@ -33,6 +33,7 @@ The crate is a single-binary package (no `[lib]` target), so unit tests live und
 - `session_rebind_survives_restart.sh` — the rebind tier: `_PTM_SESSION` is stamped on the bound window, and after a hard PTM restart under a forged `_NET_WM_PID` collision (walk tier useless) the session binding is recovered from the stamp.
 - `geometry_roundtrip_restart.sh` — the sidebar's screen position survives a graceful quit + relaunch under openbox (geometry is saved as the visible frame's root origin, never raw frame-relative ConfigureNotify coords).
 - `order_survives_desktop_switch.sh` — the ungrouped row order survives a desktop round trip and a WM restart (windows that still exist keep their slot, hidden; reads order from the SIGUSR1 dump).
+- `scroll_reaches_offscreen_rows.sh` — with 30 windows (more than fit), the mouse wheel scrolls the list and a click activates the row drawn under the pointer, down to the last row.
 
 Each script needs `xvfb`, `xdotool`, `xterm`, `openbox`, `tmux`, `scrot`, `wmctrl`, `xdpyinfo` (`sudo apt install xvfb xdotool xterm openbox tmux scrot wmctrl x11-utils`). The shared prelude/teardown lives in `tests/e2e/lib.sh`, which every script sources first: isolated Xvfb display on `:99` (`e2e_start_xvfb`), openbox when the test spawns terminals (`e2e_start_wm`), fresh `HOME` dirs registered for cleanup (`e2e_mktemp_dir`), PTM launch + window wait (`e2e_launch_ptm`), tool preflight (`e2e_require`), and one EXIT trap. Critically, lib.sh also isolates tmux (`TMUX_TMPDIR` + `unset TMUX` — the unset matters: with `$TMUX` leaked from a tmux-hosted shell, tmux ignores `TMUX_TMPDIR` and cleanup's `kill-server` would destroy the USER'S server; this happened once, don't reintroduce it). Per-script extra teardown goes in an `e2e_extra_cleanup()` function. Tests serialize via a `Mutex` in the wrapper (`E2E_LOCK`); each script picks PID-derived session names so reruns don't collide. The spawn-position test sets `PTM_TERMINAL_CMD=xterm` so it doesn't depend on gnome-terminal/DBus, runs openbox inside Xvfb so ptm sees `_NET_CLIENT_LIST` updates, and uses window-relative `xdotool mousemove --window` clicks so the openbox frame offset doesn't affect coordinates.
 
@@ -57,6 +58,7 @@ tests/
     session_rebind_survives_restart.sh  # _PTM_SESSION rebind survives PTM restart
     geometry_roundtrip_restart.sh   # sidebar position survives graceful quit + relaunch
     order_survives_desktop_switch.sh  # row order survives desktop switch + WM restart
+    scroll_reaches_offscreen_rows.sh  # wheel scroll + clicks on off-screen rows
 LICENSE
 README.md
 ```
@@ -70,7 +72,11 @@ Single-file binary (~12000 LOC) with clean separation of concerns within `main.r
 - **Renderer**: double-buffered drawing to pixmap, copies to window. Items, group headers, ghost drag, drop indicators, hover, active highlight
 - **Context menu**: override-redirect popup with pointer grab. `build_menu_entries` / `open_context_menu` / `draw_context_menu`
 - **Event loop**: single `wait_for_event` loop with two modes: context menu (grab active) and normal
-- **Tests**: `#[cfg(test)] mod tests` at bottom of `src/main.rs` — 496 unit tests covering pure state logic. The Xvfb-driven e2e harness lives separately under `tests/`.
+- **Tests**: `#[cfg(test)] mod tests` at bottom of `src/main.rs` — 530 unit tests covering pure state logic. The Xvfb-driven e2e harness lives separately under `tests/`.
+
+### Scrolling
+
+The row list scrolls; the header buttons and health banner stay fixed. `App::scroll_offset` (pixels) is subtracted in `row_y`, so everything positioned through `row_y` (hit-testing, drop targeting, the drop indicator, the rename overlay) follows the scroll for free. Never compute a row's y without `row_y`. The offset is clamped to `0..=max_scroll()` in `build_display_rows` and `set_size`, so a shrinking list or a taller window can't strand rows above the viewport. Rows above `list_clip_top()` are painted over by the header (drawn last in `redraw`) and are not hittable. Input: wheel = X buttons 4/5 (`wheel_scroll_delta`, two rows per notch); during a drag, holding the pointer near the top/bottom edge auto-scrolls one row per 250 ms save tick (`drag_autoscroll_delta`).
 
 ### Hidden vs gone windows
 

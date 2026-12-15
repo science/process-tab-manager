@@ -15,6 +15,19 @@ const ITEM_SPACING: i16 = 2;
 const HEADER_H: u16 = ITEM_H; // "+ New terminal" button row at the top
 const ITEM_Y_START: i16 = HEADER_H as i16 + ITEM_SPACING + 8;
 const DRAG_THRESHOLD: i16 = 5;
+/// Rows scrolled up past this line (just below the header buttons) are
+/// clipped and not clickable. Measured up from `App::list_top`.
+const LIST_CLIP_GAP: i16 = 4;
+/// Empty space kept below the last row when scrolled to the bottom.
+const SCROLL_BOTTOM_PAD: i16 = 6;
+/// One mouse-wheel notch scrolls two rows.
+const WHEEL_SCROLL_PX: i16 = 2 * (ITEM_H as i16 + ITEM_SPACING);
+/// While dragging, a pointer within this distance of the list's top or
+/// bottom edge scrolls the list one row per 250 ms save tick.
+const DRAG_AUTOSCROLL_EDGE: i16 = ITEM_H as i16;
+const DRAG_AUTOSCROLL_PX: i16 = ITEM_H as i16 + ITEM_SPACING;
+const SCROLLBAR_W: u16 = 3;
+const SCROLLBAR_MIN_THUMB: i16 = 16;
 const GROUP_INDENT: i16 = 16;
 const MENU_ITEM_H: u16 = 24;
 const MENU_PADDING: i16 = 4;
@@ -1945,6 +1958,10 @@ struct App {
     /// while the window manager restarts. They keep their `display_order`
     /// slot and group membership; `build_display_rows` just skips them.
     hidden_wids: HashSet<u32>,
+    /// Pixels the row list is scrolled down by. Always within
+    /// `0..=max_scroll()`; every row position goes through `row_y`, which
+    /// subtracts it, so hit-testing and drop targeting follow the scroll.
+    scroll_offset: i16,
 }
 
 /// How long a successful-drop row highlight stays visible before fading out.
@@ -1993,6 +2010,7 @@ impl App {
             frame_check_at: None,
             frame_heal_attempts: 0,
             hidden_wids: HashSet::new(),
+            scroll_offset: 0,
         }
     }
 
@@ -2201,6 +2219,97 @@ impl App {
                 }
             }
         }
+        // Fewer rows can leave the old offset past the new bottom.
+        self.clamp_scroll();
+    }
+
+    /// Rows a Normal group's members occupy when expanded: live members
+    /// whose windows are not hidden on another desktop.
+    fn shown_member_count(&self, group: &Group) -> usize {
+        group
+            .members
+            .iter()
+            .filter_map(|m| m.live_wid)
+            .filter(|w| !self.hidden_wids.contains(w))
+            .count()
+    }
+
+    // ── Scrolling ──
+
+    /// Unscrolled y of row 0: just below the header buttons (and the
+    /// health banner, when shown).
+    fn list_top(&self) -> i16 {
+        ITEM_Y_START + self.banner_height()
+    }
+
+    /// Top edge of the scrolling viewport. Anything above it belongs to
+    /// the fixed header; rows scrolled up past it are clipped.
+    fn list_clip_top(&self) -> i16 {
+        self.list_top() - LIST_CLIP_GAP
+    }
+
+    /// Largest useful `scroll_offset`: the one that brings the last row
+    /// (plus `SCROLL_BOTTOM_PAD`) to the bottom of the window. Zero when
+    /// every row fits.
+    fn max_scroll(&self) -> i16 {
+        let pitch = (ITEM_H as i32) + ITEM_SPACING as i32;
+        let content_bottom = self.list_top() as i32
+            + self.display_rows.len() as i32 * pitch
+            + SCROLL_BOTTOM_PAD as i32;
+        (content_bottom - self.height as i32).clamp(0, i16::MAX as i32) as i16
+    }
+
+    fn clamp_scroll(&mut self) {
+        self.scroll_offset = self.scroll_offset.clamp(0, self.max_scroll());
+    }
+
+    /// Scroll by `dy` pixels (positive = down), clamped to the content.
+    /// Returns whether the offset changed, i.e. whether to redraw.
+    fn scroll_by(&mut self, dy: i16) -> bool {
+        let before = self.scroll_offset;
+        self.scroll_offset = self.scroll_offset.saturating_add(dy);
+        self.clamp_scroll();
+        self.scroll_offset != before
+    }
+
+    /// Record a new window size and keep the scroll offset valid for it.
+    fn set_size(&mut self, width: u16, height: u16) {
+        self.width = width;
+        self.height = height;
+        self.clamp_scroll();
+    }
+
+    /// Scrollbar thumb as `(y, height)`, or None when the list fits. The
+    /// track runs from `list_clip_top` to `SCROLL_BOTTOM_PAD` above the
+    /// window bottom; thumb size is the visible fraction of the content.
+    fn scrollbar_thumb(&self) -> Option<(i16, u16)> {
+        let max = self.max_scroll() as i32;
+        if max == 0 {
+            return None;
+        }
+        let track_top = self.list_clip_top() as i32;
+        let track_h = self.height as i32 - SCROLL_BOTTOM_PAD as i32 - track_top;
+        if track_h < SCROLLBAR_MIN_THUMB as i32 {
+            return None;
+        }
+        let viewport_h = self.height as i32 - track_top;
+        let content_h = viewport_h + max;
+        let thumb_h = (track_h * viewport_h / content_h).clamp(SCROLLBAR_MIN_THUMB as i32, track_h);
+        let y = track_top + (track_h - thumb_h) * self.scroll_offset as i32 / max;
+        Some((y as i16, thumb_h as u16))
+    }
+
+    /// Scroll step for a drag whose pointer is at `y`: negative near (or
+    /// above) the top of the list, positive near (or below) the bottom,
+    /// zero elsewhere.
+    fn drag_autoscroll_delta(&self, y: i16) -> i16 {
+        if y < self.list_clip_top() + DRAG_AUTOSCROLL_EDGE {
+            -DRAG_AUTOSCROLL_PX
+        } else if y > self.height as i16 - DRAG_AUTOSCROLL_EDGE {
+            DRAG_AUTOSCROLL_PX
+        } else {
+            0
+        }
     }
 
     /// FM-2 fix (Phase 2c): a group member whose window is gone becomes a
@@ -2275,12 +2384,14 @@ impl App {
     }
 
     fn row_y(&self, index: usize) -> i16 {
-        ITEM_Y_START
-            + self.banner_height()
-            + (index as i16) * (ITEM_H as i16 + ITEM_SPACING)
+        self.list_top() + (index as i16) * (ITEM_H as i16 + ITEM_SPACING) - self.scroll_offset
     }
 
     fn hit_test_row(&self, y: i16) -> Option<usize> {
+        // Rows scrolled up under the fixed header are clipped, not clickable.
+        if y < self.list_clip_top() {
+            return None;
+        }
         for i in 0..self.display_rows.len() {
             let iy = self.row_y(i);
             if y >= iy && y < iy + ITEM_H as i16 {
@@ -2598,11 +2709,7 @@ impl App {
                             // TmuxSystem groups list one row per
                             // session-name member.
                             row_count += match group.kind {
-                                GroupKind::Normal => group
-                                    .live_wids()
-                                    .iter()
-                                    .filter(|w| !self.hidden_wids.contains(w))
-                                    .count(),
+                                GroupKind::Normal => self.shown_member_count(group),
                                 GroupKind::TmuxSystem => group.members.len(),
                             };
                         }
@@ -3027,7 +3134,7 @@ fn indicator_y_for_target(app: &App, target: &DropTarget) -> i16 {
             } else {
                 // Past the last member of this group → indicator below it.
                 let group = app.groups.iter().find(|g| g.id == *gid);
-                let live = group.map(|g| g.live_count()).unwrap_or(0);
+                let live = group.map(|g| app.shown_member_count(g)).unwrap_or(0);
                 if live == 0 {
                     // Collapsed or empty group — indicator just below header.
                     app.row_y(hr) + ITEM_H as i16 + (ITEM_SPACING / 2)
@@ -4036,6 +4143,16 @@ fn refresh_items(
     app.build_display_rows();
 
     Ok(())
+}
+
+/// Scroll delta for a mouse-wheel button press: X reports wheel up as
+/// button 4 and wheel down as button 5. None for every other button.
+fn wheel_scroll_delta(button: u8) -> Option<i16> {
+    match button {
+        4 => Some(-WHEEL_SCROLL_PX),
+        5 => Some(WHEEL_SCROLL_PX),
+        _ => None,
+    }
 }
 
 /// Layout for the top-row buttons. Returns the left button's rect and the
@@ -5954,12 +6071,8 @@ impl Renderer {
             }],
         )?;
 
-        // Draw the health banner (Cluster 6) — sits ABOVE the header
-        // button row. No-op when state is Healthy (zero-height).
-        self.draw_health_banner(conn, pix, app)?;
-
-        // Draw the "+ New terminal" header button above the item list.
-        self.draw_top_buttons(conn, pix, app)?;
+        // The banner and header buttons are drawn LAST (see below) so rows
+        // scrolled up under them are clipped.
 
         let dragged_row = app
             .drag
@@ -6157,6 +6270,43 @@ impl Renderer {
                     }
                 }
             }
+        }
+
+        // Fixed header: blank the strip above the scrolling list (hiding
+        // any row scrolled up under it), then paint the banner and buttons.
+        conn.change_gc(
+            self.gc,
+            &ChangeGCAux::new().foreground(self.bg_pixel).background(self.bg_pixel),
+        )?;
+        conn.poly_fill_rectangle(
+            pix,
+            self.gc,
+            &[Rectangle {
+                x: 0,
+                y: 0,
+                width: app.width,
+                height: app.list_clip_top().max(0) as u16,
+            }],
+        )?;
+        // Health banner (Cluster 6) sits ABOVE the header button row.
+        // No-op when state is Healthy (zero-height).
+        self.draw_health_banner(conn, pix, app)?;
+        // "+ New terminal" / "+ New tmux" buttons above the item list.
+        self.draw_top_buttons(conn, pix, app)?;
+
+        // Scrollbar thumb in the right margin, only when the list overflows.
+        if let Some((thumb_y, thumb_h)) = app.scrollbar_thumb() {
+            conn.change_gc(self.gc, &ChangeGCAux::new().foreground(self.text_dim_pixel))?;
+            conn.poly_fill_rectangle(
+                pix,
+                self.gc,
+                &[Rectangle {
+                    x: app.width as i16 - SCROLLBAR_W as i16 - 2,
+                    y: thumb_y,
+                    width: SCROLLBAR_W,
+                    height: thumb_h,
+                }],
+            )?;
         }
 
         conn.copy_area(pix, self.window, self.gc, 0, 0, 0, 0, app.width, app.height)?;
@@ -9395,6 +9545,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 break;
             }
             if ev.type_ == atoms.ptm_save_tick {
+                // Drag auto-scroll: a dragged row held near the top or
+                // bottom edge scrolls the list a row per tick, so it can
+                // be dropped at a position that is currently off-screen.
+                let autoscroll = app
+                    .drag
+                    .as_ref()
+                    .filter(|d| d.started)
+                    .map(|d| app.drag_autoscroll_delta(d.current_y))
+                    .unwrap_or(0);
+                if autoscroll != 0 && app.scroll_by(autoscroll) {
+                    renderer.redraw(&conn, &app)?;
+                }
                 // Cheap idle tick: just check whether the dirty-flag debounce
                 // has elapsed. Skip during user gestures so a drag/rename
                 // bursting through a save tick doesn't write a half-state.
@@ -9858,8 +10020,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     renderer.redraw(&conn, &app)?;
                 }
                 Event::ButtonPress(ev) if ev.event == window => {
-                    // Click outside the rename row → commit
-                    app.commit_rename();
+                    if let Some(dy) = wheel_scroll_delta(ev.detail) {
+                        // The rename field follows its row via row_y.
+                        app.scroll_by(dy);
+                    } else {
+                        // Click outside the rename row → commit
+                        app.commit_rename();
+                    }
                     renderer.redraw(&conn, &app)?;
                 }
                 Event::Expose(ev) if ev.count == 0 && ev.window == window => {
@@ -9870,8 +10037,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     app.y = ev.y;
                     let (new_w, new_h) = (ev.width, ev.height);
                     if new_w != app.width || new_h != app.height {
-                        app.width = new_w;
-                        app.height = new_h;
+                        app.set_size(new_w, new_h);
                         renderer.resize(&conn, new_w, new_h)?;
                         renderer.redraw(&conn, &app)?;
                     }
@@ -9891,8 +10057,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 app.y = ev.y;
                 let (new_w, new_h) = (ev.width, ev.height);
                 if new_w != app.width || new_h != app.height {
-                    app.width = new_w;
-                    app.height = new_h;
+                    app.set_size(new_w, new_h);
                     renderer.resize(&conn, new_w, new_h)?;
                     renderer.redraw(&conn, &app)?;
                 }
@@ -9955,6 +10120,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 current_y: ev.event_y,
                                 started: false,
                             });
+                        }
+                    }
+                    4 | 5 => {
+                        let dy = wheel_scroll_delta(ev.detail).unwrap_or(0);
+                        if app.scroll_by(dy) && app.drag.is_none() {
+                            // The rows moved under a still pointer.
+                            app.hover_row = app.hit_test_row(ev.event_y);
                         }
                     }
                     3 => {
@@ -10283,6 +10455,133 @@ mod tests {
         app.toggle_collapse(0); // expand
         assert_eq!(app.display_rows.len(), 2);
         assert!(matches!(app.display_rows[1], DisplayRow::Window { wid: 1, group_id: Some(0) }));
+    }
+
+    // ── Scrolling ──
+    //
+    // App::new's window is WIN_H (600) tall; rows start at list_top() (38)
+    // and are ITEM_H + ITEM_SPACING (30) apart, so 18 rows fit.
+
+    fn app_with_rows(n: u32) -> App {
+        let mut app = make_app();
+        for w in 1..=n {
+            add_item(&mut app, w, "w");
+        }
+        app.build_display_rows();
+        app
+    }
+
+    const ROW_PITCH: i16 = ITEM_H as i16 + ITEM_SPACING;
+
+    #[test]
+    fn no_scroll_when_rows_fit() {
+        let mut app = app_with_rows(10);
+        assert_eq!(app.max_scroll(), 0);
+        assert!(!app.scroll_by(100), "nothing to scroll");
+        assert_eq!(app.scroll_offset, 0);
+        assert_eq!(app.scrollbar_thumb(), None);
+    }
+
+    #[test]
+    fn max_scroll_reveals_last_row_with_bottom_padding() {
+        let app = app_with_rows(25);
+        let content_bottom = app.list_top() + 25 * ROW_PITCH + SCROLL_BOTTOM_PAD;
+        assert_eq!(app.max_scroll(), content_bottom - app.height as i16);
+        assert!(app.max_scroll() > 0);
+    }
+
+    #[test]
+    fn scroll_by_clamps_and_shifts_rows() {
+        let mut app = app_with_rows(25);
+        let y0 = app.row_y(0);
+        assert!(app.scroll_by(45));
+        assert_eq!(app.scroll_offset, 45);
+        assert_eq!(app.row_y(0), y0 - 45);
+        assert!(app.scroll_by(10_000));
+        assert_eq!(app.scroll_offset, app.max_scroll());
+        assert!(!app.scroll_by(1), "already at bottom");
+        assert!(app.scroll_by(-10_000));
+        assert_eq!(app.scroll_offset, 0);
+        assert!(!app.scroll_by(-1), "already at top");
+    }
+
+    #[test]
+    fn rows_shrinking_reclamps_scroll() {
+        let mut app = app_with_rows(25);
+        app.scroll_by(10_000);
+        // Most windows close: the list now fits, so the offset must reset
+        // or the remaining rows would sit above the viewport.
+        app.display_order.truncate(5);
+        app.build_display_rows();
+        assert_eq!(app.scroll_offset, 0);
+    }
+
+    #[test]
+    fn resize_reclamps_scroll() {
+        let mut app = app_with_rows(25);
+        app.scroll_by(10_000);
+        app.set_size(app.width, 2000);
+        assert_eq!(app.scroll_offset, 0);
+    }
+
+    #[test]
+    fn hit_test_follows_scroll() {
+        let mut app = app_with_rows(25);
+        app.scroll_by(3 * ROW_PITCH);
+        // The first fully visible row is now row 3.
+        assert_eq!(app.hit_test_row(app.list_top() + 5), Some(3));
+        assert_eq!(app.hit_test_row(app.row_y(20) + 5), Some(20));
+    }
+
+    #[test]
+    fn rows_scrolled_under_header_are_not_hittable() {
+        let mut app = app_with_rows(25);
+        app.scroll_by(ROW_PITCH / 2); // row 0 half under the header
+        let y = app.list_clip_top() - 1;
+        assert!(app.row_y(0) <= y && y < app.row_y(0) + ITEM_H as i16);
+        assert_eq!(app.hit_test_row(y), None);
+    }
+
+    #[test]
+    fn wheel_buttons_map_to_scroll_steps() {
+        assert_eq!(wheel_scroll_delta(4), Some(-WHEEL_SCROLL_PX));
+        assert_eq!(wheel_scroll_delta(5), Some(WHEEL_SCROLL_PX));
+        assert_eq!(wheel_scroll_delta(1), None);
+        assert_eq!(wheel_scroll_delta(3), None);
+    }
+
+    #[test]
+    fn scrollbar_thumb_tracks_offset() {
+        let mut app = app_with_rows(40);
+        let track_top = app.list_clip_top();
+        let track_bottom = app.height as i16 - SCROLL_BOTTOM_PAD;
+        let (y, h) = app.scrollbar_thumb().expect("overflowing list shows a thumb");
+        assert_eq!(y, track_top);
+        assert!(h as i16 >= SCROLLBAR_MIN_THUMB && (h as i16) < track_bottom - track_top);
+        app.scroll_by(10_000);
+        let (y, h) = app.scrollbar_thumb().unwrap();
+        assert_eq!(y + h as i16, track_bottom);
+    }
+
+    #[test]
+    fn drag_autoscroll_only_near_edges() {
+        let app = app_with_rows(25);
+        assert!(app.drag_autoscroll_delta(app.list_clip_top() + 2) < 0);
+        assert!(app.drag_autoscroll_delta(app.height as i16 - 2) > 0);
+        assert_eq!(app.drag_autoscroll_delta(app.height as i16 / 2), 0);
+        // Above the list (over the header) still scrolls up.
+        assert!(app.drag_autoscroll_delta(0) < 0);
+    }
+
+    #[test]
+    fn drop_targets_follow_scroll() {
+        let mut app = app_with_rows(25);
+        app.scroll_by(5 * ROW_PITCH);
+        // Drag row 20 to the upper half of row 7.
+        let y = app.row_y(7) + 3;
+        assert_eq!(classify_drop(&app, 20, y), DropTarget::InsertBefore(7));
+        app.apply_drop_target(20, classify_drop(&app, 20, y));
+        assert_eq!(row_wids(&app)[7], 21, "wid 21 was row 20");
     }
 
     // ── Order stability across desktop switches / WM restarts ──
